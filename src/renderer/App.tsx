@@ -438,6 +438,7 @@ export default function App() {
   const [contrast, setContrast] = useState(100)
   const [invertDisplay, setInvertDisplay] = useState(false)
   const [viewOriginal, setViewOriginal] = useState(false)
+  const [showSaturation, setShowSaturation] = useState(false)
   const [useBgSubtract, setUseBgSubtract] = useState(false)
   const [showDoseResponse, setShowDoseResponse] = useState(false)
   const [plotType, setPlotType] = useState<'scatter' | 'bar'>('scatter')
@@ -971,6 +972,26 @@ export default function App() {
       ctx.putImageData(imageData, 0, 0)
     }
 
+    // Saturation / clipping overlay
+    if (showSaturation && rawChannelR && rawChannelG && rawChannelB && rawPixelW > 0) {
+      const satCanvas = document.createElement('canvas')
+      satCanvas.width = rawPixelW; satCanvas.height = rawPixelH
+      const satCtx = satCanvas.getContext('2d')!
+      const satData = satCtx.createImageData(rawPixelW, rawPixelH)
+      const n = rawPixelW * rawPixelH
+      for (let i = 0; i < n; i++) {
+        const r = rawChannelR[i], g = rawChannelG[i], b = rawChannelB[i]
+        const base = i * 4
+        if (r >= 1.0 || g >= 1.0 || b >= 1.0) {
+          satData.data[base] = 255; satData.data[base + 1] = 0; satData.data[base + 2] = 0; satData.data[base + 3] = 210
+        } else if (r <= 0.0 && g <= 0.0 && b <= 0.0) {
+          satData.data[base] = 0; satData.data[base + 1] = 100; satData.data[base + 2] = 255; satData.data[base + 3] = 180
+        }
+      }
+      satCtx.putImageData(satData, 0, 0)
+      ctx.drawImage(satCanvas, 0, 0, canvasDisplayW, canvasDisplayH)
+    }
+
     const roiDraw: ROI | null = drag?.type === 'roi' ? normRect(drag.x0, drag.y0, drag.x1, drag.y1) : roi
     if (roiDraw) {
       const { cx: rx, cy: ry } = toCanvas(roiDraw.x, roiDraw.y)
@@ -1104,7 +1125,7 @@ export default function App() {
         ctx.restore()
       })
     }
-  }, [imgSrc, canvasDisplayW, canvasDisplayH, roi, strips, drag, step, lanes, activeStripId, selectedBand, selectedBgStrip, toCanvas, brightness, contrast, invertDisplay, viewOriginal])
+  }, [imgSrc, canvasDisplayW, canvasDisplayH, roi, strips, drag, step, lanes, activeStripId, selectedBand, selectedBgStrip, toCanvas, brightness, contrast, invertDisplay, viewOriginal, showSaturation, rawChannelR, rawChannelG, rawChannelB, rawPixelW, rawPixelH])
 
   useEffect(() => { drawCanvas() }, [drawCanvas])
 
@@ -1878,6 +1899,18 @@ export default function App() {
                 <div style={{ fontSize: 10, color: '#475569', marginTop: 4 }}>
                   A/B compares your brightness/contrast edits — invert stays on.
                   Reset returns to original brightness &amp; contrast.
+                </div>
+                <div style={{ borderTop: '1px solid #1e293b', marginTop: 10, paddingTop: 10 }}>
+                  <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, cursor: 'pointer' }}>
+                    <input type="checkbox" checked={showSaturation} onChange={e => setShowSaturation(e.target.checked)} />
+                    <span>Highlight saturated / clipped pixels</span>
+                  </label>
+                  {showSaturation && (
+                    <div style={{ fontSize: 10, color: '#94a3b8', marginTop: 5, lineHeight: 1.5, paddingLeft: 20 }}>
+                      <span style={{ color: '#f87171', fontWeight: 600 }}>■ Red</span> = saturated (max value — signal unreliable)<br />
+                      <span style={{ color: '#60a5fa', fontWeight: 600 }}>■ Blue</span> = clipped (zero value)
+                    </div>
+                  )}
                 </div>
               </div>
             </SideSection>
