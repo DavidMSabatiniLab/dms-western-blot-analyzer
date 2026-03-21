@@ -1715,7 +1715,8 @@ export default function App() {
 
             <p style={{ fontWeight: 700, color: '#e2e8f0', marginBottom: 2, marginTop: 20 }}>Step 3 — Define strips and lanes</p>
             <p style={{ marginTop: 0 }}><b>Strips</b> correspond to antibodies (one per horizontal band in the blot). Enter one antibody name per line, then click <b>Generate Strips</b> to divide the ROI into horizontal strips. Drag strips to reposition them; drag their edges to resize.</p>
-            <p><b>Lanes</b> correspond to sample columns. Add lanes and assign each a label and optionally a concentration or time point. Mark one lane per group as <b>Ctrl</b> — all other lanes in that group will be normalized to it. You can have multiple control groups (e.g., two separate time courses side by side).</p>
+            <p><b>Lanes</b> correspond to sample columns. Add lanes and assign each a label and optionally a concentration or time point. Mark one lane per group as <b>Ctrl</b> — the signal in every other lane will be divided by the ctrl lane's signal, yielding a normalized ratio. A ctrl lane always reports a value of 1.0. You can have multiple control groups if you have two independent experiments or time courses side by side on the same blot — designate one ctrl lane per group and each non-ctrl lane is normalized to the nearest ctrl.</p>
+            <p>When multiple ctrl groups are defined, a <b>Series names</b> panel appears below the lane list. Each series corresponds to one ctrl group. Give each a meaningful name (e.g., "Vehicle", "Treatment A") — these labels appear in the plot legend when you use the <b>Separate ctrl groups</b> option in the plot panel.</p>
             <p>Lanes are listed in physical left-to-right order by default. If your samples were run in a non-logical order on the gel (for example, a dose series that does not run low-to-high from left to right), use the <b>Reorder lanes</b> button to assign a custom display order. Each lane gets an editable number; changing a number immediately re-sorts the lane list, the quantitation table, and bar charts to reflect your chosen order. If you enter a number already used by another lane, that lane's number is cleared and must be reassigned. Use <b>Reset order</b> to return to physical left-to-right order at any time.</p>
             <p><b>Important:</b> Lane reordering affects the data table and bar charts only. It has no effect on scatter plots. In scatter plots, each point is positioned on the x-axis by its assigned concentration or time value — not by its lane position — so a dose-response curve will always display correctly regardless of the physical order samples were run on the gel. If a lane has no concentration or time value assigned, scatter plot points fall back to being labeled by lane name.</p>
 
@@ -1728,6 +1729,11 @@ export default function App() {
               <li><b>To resize a box</b>, hover over it and drag any of its four edges inward or outward.</li>
               <li><b>To move a box</b>, drag it by its center to reposition it over the band.</li>
               <li><b>To rotate a box</b>, use the rotate handle that appears when hovering over a band box. This is especially useful when a band runs slightly diagonal — rotating the box to match the tilt gives a better fit and more accurate signal capture.</li>
+            </ul>
+            <p>Each strip has two optional designations accessible via checkboxes in the approval panel:</p>
+            <ul style={{ marginTop: 0, paddingLeft: 20 }}>
+              <li><b>Loading ctrl</b> — mark this strip as a loading control (e.g., total protein, actin, GAPDH). Its per-lane intensities will divide every other strip's intensities lane-by-lane before normalization to the ctrl lane, correcting for unequal sample loading. Only one strip can be the loading control at a time.</li>
+              <li><b>Neg ctrl</b> — marks this strip as a negative control. It is still quantitated normally and appears in the data table, but in scatter plots it is shown as a dotted line with no curve fit or EC50 calculated.</li>
             </ul>
             <p>Once you are satisfied with the band and background box placement for a strip, click <b>Approve</b> on that strip. Repeat for all strips. Quantitation tables and plots become available once all strips are approved.</p>
 
