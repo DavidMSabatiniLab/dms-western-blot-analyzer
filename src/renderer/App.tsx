@@ -448,6 +448,8 @@ export default function App() {
   const [connectLines, setConnectLines] = useState(false)
   const [seriesList, setSeriesList] = useState<Series[]>([])
   const [plotAxisSettings, setPlotAxisSettings] = useState<Map<string, PlotAxisSettings>>(new Map())
+  const [saveModalOpen, setSaveModalOpen] = useState(false)
+  const [saveFileName, setSaveFileName] = useState('')
 
   type DragState =
     | { type: 'roi'; x0: number; y0: number; x1: number; y1: number }
@@ -536,6 +538,8 @@ export default function App() {
   // Drag-and-drop: capture phase on window fires before any element handler or browser default.
   // processFileRef always points to the latest processFile so the closure is never stale.
   const processFileRef = useRef<(f: File) => void>(() => {})
+  // Set to true during loadAnalysis to prevent auto-detection from overwriting loaded band positions
+  const skipDetectionRef = useRef(false)
   useEffect(() => {
     const onDragOver = (e: DragEvent) => { e.preventDefault(); e.stopPropagation() }
     const onDrop = (e: DragEvent) => {
@@ -695,7 +699,9 @@ export default function App() {
         // Auto-detect polarity: chemi images have near-zero median (bright bands on dark bg).
         // Film scan TIFFs have high median (dark bands on light bg).
         const medianRaw = sorted[Math.floor(pixCount * 0.5)]
-        setInvertSignal(medianRaw > 0.5)
+        const isFilmScan = medianRaw > 0.5
+        setInvertSignal(isFilmScan)
+        setInvertDisplay(!isFilmScan)  // Chemi images: auto-invert display so bands appear dark on white
         setImgW(w); setImgH(h)
         setImgSrc(url); setRoi(null); setStrips([]); setStep(1)
         return
@@ -732,7 +738,9 @@ export default function App() {
       setIsColorImage(true)
       // Auto-detect polarity from median pixel brightness.
       const r_sorted = Float32Array.from(r_ch).sort()
-      setInvertSignal(r_sorted[Math.floor(w * h * 0.5)] > 0.5)
+      const isFilmScan = r_sorted[Math.floor(w * h * 0.5)] > 0.5
+      setInvertSignal(isFilmScan)
+      setInvertDisplay(!isFilmScan)  // Chemi images: auto-invert display so bands appear dark on white
       setImgSrc(url); setRoi(null); setStrips([]); setStep(1)
     }
     img.onerror = () => setUploadError('Could not load image — is it a valid PNG/JPG?')
@@ -888,12 +896,8 @@ export default function App() {
           return { cx: laneCX, cy: medianY, rotation: prevRot }
         })
 
-        // Position bgBox to the left of the strip label.
-        // The label sits ~80 canvas px left of the ROI edge; convert to image pixels.
-        // Always recompute on every detection (don't preserve stale positions with ??).
-        const cdToImg = cdWRef.current > 0 ? imgWRef.current / cdWRef.current : Math.max(1, imgWRef.current / 800)
-        const bgX = Math.max(proposedW / 2 + 4, r.x - proposedW / 2 - Math.round(110 * cdToImg))
-        const bgBox = { cx: bgX, cy: strip.bgBox?.cy ?? strip.yCenter }
+        // Position bgBox at the center of the strip
+        const bgBox = { cx: r.x + r.w / 2, cy: strip.yCenter }
         return { ...strip, boxW: proposedW, boxH: proposedH, approved: false, bandCenters: newCenters, bgBox }
       }))
 
@@ -902,6 +906,7 @@ export default function App() {
   }, [])
 
   useEffect(() => {
+    if (skipDetectionRef.current) return
     if (step === 3 && strips.length > 0 && lanes.length > 0) runDetection()
   }, [step]) // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -917,6 +922,7 @@ export default function App() {
   }, [bandPadding]) // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
+    if (skipDetectionRef.current) return
     if (step === 3 && strips.length > 0) runDetection()
   }, [lanes.length]) // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -924,9 +930,7 @@ export default function App() {
     if (!useBgSubtract || !roi || strips.length === 0) return
     setStrips(prev => prev.map(strip => {
       if (strip.bgBox) return strip
-      const cdToImg2 = canvasDisplayW > 0 ? imgW / canvasDisplayW : Math.max(1, imgW / 800)
-      const bx = Math.max((strip.boxW || 20) / 2 + 4, roi.x - (strip.boxW || 20) / 2 - Math.round(110 * cdToImg2))
-      return { ...strip, bgBox: { cx: bx, cy: strip.yCenter } }
+      return { ...strip, bgBox: { cx: roi.x + roi.w / 2, cy: strip.yCenter } }
     }))
   }, [useBgSubtract]) // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -972,7 +976,7 @@ export default function App() {
       const { cx: rx, cy: ry } = toCanvas(roiDraw.x, roiDraw.y)
       const { cx: rw, cy: rh } = toCanvas(roiDraw.w, roiDraw.h)
       ctx.save()
-      ctx.strokeStyle = '#facc15'; ctx.lineWidth = 0.5; ctx.setLineDash([6, 4])
+      ctx.strokeStyle = '#facc15'; ctx.lineWidth = 2; ctx.setLineDash([6, 4])
       ctx.strokeRect(rx, ry, rw, rh); ctx.setLineDash([])
       ctx.fillStyle = 'rgba(250,204,21,0.04)'; ctx.fillRect(rx, ry, rw, rh)
       ctx.restore()
@@ -1047,9 +1051,15 @@ export default function App() {
             ctx.strokeRect(-bw / 2, -bh / 2, bw, bh)
             ctx.fillStyle = strip.color + (isSel ? '28' : '14')
             ctx.fillRect(-bw / 2, -bh / 2, bw, bh)
-            ctx.fillStyle = strip.color
-            ctx.font = '9px monospace'
-            ctx.fillText(String(gi + 1), -bw / 2 + 2, -bh / 2 + 10)
+            ctx.font = 'bold 11px monospace'
+            ctx.textAlign = 'center'
+            ctx.textBaseline = 'middle'
+            ctx.lineWidth = 2.5
+            ctx.lineJoin = 'round'
+            ctx.strokeStyle = '#000'
+            ctx.strokeText(String(gi + 1), 0, 0)
+            ctx.fillStyle = '#fff'
+            ctx.fillText(String(gi + 1), 0, 0)
 
             if (isSel) {
               ctx.fillStyle = '#fff'; ctx.strokeStyle = '#333'; ctx.lineWidth = 1
@@ -1082,8 +1092,15 @@ export default function App() {
         ctx.setLineDash([])
         ctx.fillStyle = strip.color + (isBgSel ? '28' : '14')
         ctx.fillRect(-bw / 2, -bh / 2, bw, bh)
-        ctx.fillStyle = strip.color; ctx.font = '9px monospace'
-        ctx.fillText('Bg', -bw / 2 + 2, -bh / 2 + 10)
+        ctx.font = '14px monospace'
+        ctx.textAlign = 'center'
+        ctx.textBaseline = 'middle'
+        ctx.lineWidth = 2.5
+        ctx.lineJoin = 'round'
+        ctx.strokeStyle = '#000'
+        ctx.strokeText('Bg', 0, 0)
+        ctx.fillStyle = '#fff'
+        ctx.fillText('Bg', 0, 0)
         ctx.restore()
       })
     }
@@ -1542,10 +1559,139 @@ export default function App() {
     })
   }
 
+  // ── Save / Load Analysis (.wba) ─────────────────────────────────────────────
+
+  const saveAnalysis = async (downloadName: string) => {
+    if (!imgSrc) return
+    let imgDataUrl: string
+    if (imgSrc.startsWith('data:')) {
+      imgDataUrl = imgSrc
+    } else {
+      const src = loadedImgRef.current
+      if (!src) return
+      const off = document.createElement('canvas')
+      off.width = imgW; off.height = imgH
+      off.getContext('2d')!.drawImage(src, 0, 0)
+      imgDataUrl = off.toDataURL('image/png')
+    }
+    const saveObj = {
+      version: 1, imgDataUrl, imgFileName, bitDepth, isColorImage,
+      rawPixelW, rawPixelH, roi, strips, lanes,
+      step, channelMode, invertSignal, invertDisplay, brightness, contrast,
+      bandPadding, useBgSubtract, fitType, plotType, showDoseResponse,
+      overlapPlots, overlapStrips, overlapGroups, connectLines, seriesList,
+      plotAxisSettings: Object.fromEntries(plotAxisSettings), antibodyInput,
+    }
+    const blob = new Blob([JSON.stringify(saveObj)], { type: 'application/json' })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url; a.download = `${downloadName.trim() || 'analysis'}.wba`; a.click()
+    URL.revokeObjectURL(url)
+    setSaveModalOpen(false)
+  }
+
+  const loadAnalysis = (file: File) => {
+    const reader = new FileReader()
+    reader.onload = (ev) => {
+      try {
+        const data = JSON.parse(ev.target!.result as string)
+        const img = new Image()
+        img.onload = () => {
+          const w = img.naturalWidth, h = img.naturalHeight
+          const off = document.createElement('canvas')
+          off.width = w; off.height = h
+          const ctx = off.getContext('2d')!
+          ctx.drawImage(img, 0, 0)
+          const px = ctx.getImageData(0, 0, w, h).data
+          const r_ch = new Float32Array(w * h)
+          const g_ch = new Float32Array(w * h)
+          const b_ch = new Float32Array(w * h)
+          for (let i = 0; i < w * h; i++) {
+            r_ch[i] = px[i * 4] / 255
+            g_ch[i] = px[i * 4 + 1] / 255
+            b_ch[i] = px[i * 4 + 2] / 255
+          }
+          loadedImgRef.current = img
+          // Suppress auto-detection effects so loaded band positions are preserved
+          skipDetectionRef.current = true
+          // Pre-sync prevBandPaddingRef so the padding effect doesn't rescale loaded boxes
+          prevBandPaddingRef.current = data.bandPadding ?? 18
+          setRawChannelR(r_ch); setRawChannelG(g_ch); setRawChannelB(b_ch)
+          setRawPixelW(w); setRawPixelH(h)
+          setImgW(w); setImgH(h)
+          setImgSrc(data.imgDataUrl)
+          setImgFileName(data.imgFileName ?? 'untitled')
+          setBitDepth(data.bitDepth ?? 8)
+          setIsColorImage(data.isColorImage ?? true)
+          setChannelMode(data.channelMode ?? 'avg')
+          setInvertSignal(data.invertSignal ?? true)
+          setInvertDisplay(data.invertDisplay ?? false)
+          setBrightness(data.brightness ?? 100)
+          setContrast(data.contrast ?? 100)
+          setBandPadding(data.bandPadding ?? 18)
+          setUseBgSubtract(data.useBgSubtract ?? false)
+          setFitType(data.fitType ?? '4pl')
+          setPlotType(data.plotType ?? 'scatter')
+          setShowDoseResponse(data.showDoseResponse ?? false)
+          setOverlapPlots(data.overlapPlots ?? false)
+          setOverlapStrips(data.overlapStrips ?? [])
+          setOverlapGroups(data.overlapGroups ?? true)
+          setConnectLines(data.connectLines ?? false)
+          setSeriesList(data.seriesList ?? [])
+          setPlotAxisSettings(data.plotAxisSettings
+            ? new Map(Object.entries(data.plotAxisSettings) as [string, PlotAxisSettings][])
+            : new Map())
+          setRoi(data.roi ?? null)
+          setStrips(data.strips ?? [])
+          setLanes(data.lanes ?? [])
+          setStep(data.step ?? 1)
+          setAntibodyInput(data.antibodyInput ?? '')
+          setDrag(null)
+          setSelectedBand(null)
+          setSelectedBgStrip(null)
+          setBgDrawStrip(null)
+          setDetecting(false)
+          setActiveStripId(null)
+          setUploadError(null)
+          // Clear suppression flag after effects have run
+          setTimeout(() => { skipDetectionRef.current = false }, 50)
+        }
+        img.onerror = () => setUploadError('Failed to restore image from save file')
+        img.src = data.imgDataUrl
+      } catch (err) {
+        setUploadError(`Failed to load .wba file: ${err instanceof Error ? err.message : String(err)}`)
+      }
+    }
+    reader.readAsText(file)
+  }
+
   // ─── Render ────────────────────────────────────────────────────────────────
 
   return (
     <div style={{ minHeight: '100vh', background: '#0f172a', color: '#e2e8f0', fontFamily: 'system-ui, sans-serif', display: 'flex', flexDirection: 'column' }}>
+
+      {saveModalOpen && (
+        <div onClick={() => setSaveModalOpen(false)} style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.6)', zIndex: 1000, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+          <div onClick={e => e.stopPropagation()} style={{ background: '#1e293b', border: '1px solid #334155', borderRadius: 10, padding: '24px 28px', width: 360, color: '#e2e8f0' }}>
+            <div style={{ fontSize: 14, fontWeight: 700, marginBottom: 14, color: '#7dd3fc' }}>Save Analysis</div>
+            <div style={{ fontSize: 12, color: '#94a3b8', marginBottom: 8 }}>File name <span style={{ color: '#475569' }}>(without extension)</span></div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 0, marginBottom: 18 }}>
+              <input
+                autoFocus
+                value={saveFileName}
+                onChange={e => setSaveFileName(e.target.value)}
+                onKeyDown={e => { if (e.key === 'Enter') saveAnalysis(saveFileName); if (e.key === 'Escape') setSaveModalOpen(false) }}
+                style={{ flex: 1, background: '#0f172a', border: '1px solid #334155', borderRight: 'none', borderRadius: '6px 0 0 6px', color: '#e2e8f0', fontSize: 13, padding: '7px 10px', outline: 'none' }}
+              />
+              <span style={{ background: '#0f172a', border: '1px solid #334155', borderLeft: 'none', borderRadius: '0 6px 6px 0', color: '#475569', fontSize: 12, padding: '7px 10px', whiteSpace: 'nowrap' }}>.wba</span>
+            </div>
+            <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
+              <button onClick={() => setSaveModalOpen(false)} style={{ padding: '6px 16px', background: '#1e293b', border: '1px solid #334155', borderRadius: 6, color: '#94a3b8', fontSize: 13, cursor: 'pointer' }}>Cancel</button>
+              <button onClick={() => saveAnalysis(saveFileName)} style={{ padding: '6px 16px', background: '#0ea5e9', border: 'none', borderRadius: 6, color: '#fff', fontSize: 13, fontWeight: 600, cursor: 'pointer' }}>Download</button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {showInstructions && (
         <div onClick={() => setShowInstructions(false)} style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.7)', zIndex: 1000, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
@@ -1560,20 +1706,20 @@ export default function App() {
             <p style={{ fontWeight: 600, color: '#7dd3fc', marginBottom: 4 }}>Supported image formats</p>
             <p style={{ marginTop: 0 }}>PNG, JPG, and TIFF (including 16-bit grayscale). For multi-channel color images, you can select which channel (R/G/B) or a grayscale composite to use for quantitation.</p>
 
-            <p style={{ fontWeight: 700, color: '#e2e8f0', marginBottom: 2 }}>Step 1 — Upload your image</p>
+            <p style={{ fontWeight: 700, color: '#e2e8f0', marginBottom: 2, marginTop: 16 }}>Step 1 — Upload your image</p>
             <p style={{ marginTop: 0 }}>Drag and drop or click to upload your blot image. Use the brightness and contrast sliders to improve visibility. Toggle <b>Invert</b> to flip the image if your bands appear dark-on-light. These display adjustments do not affect quantitation. Use the <b>A/B</b> button to compare the adjusted view against the original.</p>
 
-            <p style={{ fontWeight: 700, color: '#e2e8f0', marginBottom: 2 }}>Step 2 — Draw the ROI</p>
+            <p style={{ fontWeight: 700, color: '#e2e8f0', marginBottom: 2, marginTop: 20 }}>Step 2 — Draw the ROI</p>
             <p style={{ marginTop: 0 }}>Click and drag on the image to define a Region of Interest (ROI) that spans all the lanes and strips you want to analyze. Resize it by dragging any edge.</p>
             <p>If your original image is very large and unwieldy, you can use the <b>Crop image to ROI</b> button to permanently trim the image to just the ROI. This makes the canvas smaller and easier to work with. The crop option is only available before you add any antibody strips — once strips are defined, the button disappears. Cropping is irreversible within a session; to restore the original image you must reload it. When drawing the ROI before cropping, leave a margin of empty blot space around the bands — you will need room outside the strip boundaries to place background subtraction boxes later.</p>
 
-            <p style={{ fontWeight: 700, color: '#e2e8f0', marginBottom: 2 }}>Step 3 — Define strips and lanes</p>
+            <p style={{ fontWeight: 700, color: '#e2e8f0', marginBottom: 2, marginTop: 20 }}>Step 3 — Define strips and lanes</p>
             <p style={{ marginTop: 0 }}><b>Strips</b> correspond to antibodies (one per horizontal band in the blot). Enter one antibody name per line, then click <b>Generate Strips</b> to divide the ROI into horizontal strips. Drag strips to reposition them; drag their edges to resize.</p>
             <p><b>Lanes</b> correspond to sample columns. Add lanes and assign each a label and optionally a concentration or time point. Mark one lane per group as <b>Ctrl</b> — all other lanes in that group will be normalized to it. You can have multiple control groups (e.g., two separate time courses side by side).</p>
             <p>Lanes are listed in physical left-to-right order by default. If your samples were run in a non-logical order on the gel (for example, a dose series that does not run low-to-high from left to right), use the <b>Reorder lanes</b> button to assign a custom display order. Each lane gets an editable number; changing a number immediately re-sorts the lane list, the quantitation table, and bar charts to reflect your chosen order. If you enter a number already used by another lane, that lane's number is cleared and must be reassigned. Use <b>Reset order</b> to return to physical left-to-right order at any time.</p>
             <p><b>Important:</b> Lane reordering affects the data table and bar charts only. It has no effect on scatter plots. In scatter plots, each point is positioned on the x-axis by its assigned concentration or time value — not by its lane position — so a dose-response curve will always display correctly regardless of the physical order samples were run on the gel. If a lane has no concentration or time value assigned, scatter plot points fall back to being labeled by lane name.</p>
 
-            <p style={{ fontWeight: 700, color: '#e2e8f0', marginBottom: 2 }}>Step 4 — Detect and approve bands</p>
+            <p style={{ fontWeight: 700, color: '#e2e8f0', marginBottom: 2, marginTop: 20 }}>Step 4 — Detect and approve bands</p>
             <p style={{ marginTop: 0 }}>Click <b>Detect Bands</b> to automatically locate band centers within each strip/lane intersection. The app measures the width and height of each band's signal profile and sizes the box accordingly, then adds a fixed amount of padding on each side (18% per side) to ensure the full band is captured. A separate <b>background box</b> can be placed on each strip by clicking in a signal-free region of the blot — this is used for local background subtraction.</p>
             <p style={{ color: '#fbbf24', fontWeight: 600 }}>Automatic detection is a starting point, not a final result. The app will often mis-size or mis-position boxes, so you should always inspect and manually adjust each box before approving a strip. Do not skip this step — poorly placed boxes will produce inaccurate quantitation.</p>
             <p>A few important things to know about band boxes:</p>
@@ -1585,13 +1731,17 @@ export default function App() {
             </ul>
             <p>Once you are satisfied with the band and background box placement for a strip, click <b>Approve</b> on that strip. Repeat for all strips. Quantitation tables and plots become available once all strips are approved.</p>
 
-            <p style={{ fontWeight: 700, color: '#e2e8f0', marginBottom: 2 }}>Step 5 — View plots</p>
+            <p style={{ fontWeight: 700, color: '#e2e8f0', marginBottom: 2, marginTop: 20 }}>Step 5 — View plots</p>
             <p style={{ marginTop: 0 }}>Switch to the <b>Plot Preview</b> panel on the right. Choose between <b>Scatter</b> (normalized signal vs. concentration/time) and <b>Bar</b> (signal per lane). Options include connecting points with lines, dose-response curve fitting with EC50, overlapping multiple antibodies on a single plot, and separating multiple control groups into individual plots. Export individual plots as PNG using the <b>Export PNG</b> button below each plot.</p>
             <p style={{ color: '#94a3b8' }}><b>Note:</b> The plots in this app are for data preview only. They are intended to help you verify your quantitation and explore your results — not to produce figures for publication. For publication-quality figures, export your data as CSV and re-plot in GraphPad Prism, Python, R, or your preferred tool.</p>
 
+            <p style={{ fontWeight: 600, color: '#7dd3fc', marginBottom: 4 }}>Saving and loading analyses</p>
+            <p style={{ marginTop: 0 }}>Use the <b>💾 Save</b> button in the header to save your entire analysis — image, ROI, strips, lanes, band positions, and all settings — to a single <b>.wba</b> file. You will be prompted to choose a filename before the file downloads. To resume later, click <b>📂 Load</b> and select the .wba file; everything will be restored exactly as you left it, including manually adjusted band boxes.</p>
+            <p style={{ color: '#94a3b8', marginTop: 0, fontSize: 12 }}><b>Note:</b> For 16-bit TIFF images, the save file stores the display-scaled (8-bit) version of the image. Quantitation results on reload will be computed from 8-bit pixel values rather than the original 16-bit data, which is an acceptable trade-off in most cases. If you need full 16-bit precision, keep the original TIFF and reload it from disk.</p>
+
             <p style={{ fontWeight: 600, color: '#7dd3fc', marginBottom: 4 }}>Tips</p>
             <ul style={{ marginTop: 0, paddingLeft: 20 }}>
-              <li>If your image was scanned with signal appearing as dark bands on a light background, enable <b>Invert Signal</b> — this ensures bright pixels are treated as high signal.</li>
+              <li>The app auto-detects image polarity on upload. If quantitation looks wrong, check the <b>Invert Signal</b> setting in Image Adjustments — it should be on for dark bands on a light background (film scans), and off for bright bands on a dark background (chemiluminescence).</li>
               <li>Concentration/time units set on the first lane propagate to all lanes automatically.</li>
               <li>When you have two independent experiments side by side, designate a control lane for each series and use <b>Separate ctrl groups</b> in the plot options.</li>
             </ul>
@@ -1620,6 +1770,32 @@ export default function App() {
               {n === 1 ? '1 · Load Image & ROI' : n === 2 ? '2 · Designate Antibodies' : '3 · Label Lanes & Quantitate'}
             </button>
           ))}
+          <button
+            onClick={() => { setSaveFileName(`${imgFileName}_analysis`); setSaveModalOpen(true) }}
+            disabled={!imgSrc}
+            title="Save analysis to .wba file"
+            style={{
+              padding: '4px 14px', borderRadius: 20, border: '1px solid #334155',
+              cursor: imgSrc ? 'pointer' : 'default', fontSize: 12, fontWeight: 600,
+              background: '#0f172a', color: imgSrc ? '#94a3b8' : '#475569',
+              opacity: imgSrc ? 1 : 0.4, marginLeft: 6,
+            }}>
+            💾 Save
+          </button>
+          <label
+            title="Load a saved .wba analysis"
+            style={{
+              padding: '4px 14px', borderRadius: 20, border: '1px solid #334155',
+              cursor: 'pointer', fontSize: 12, fontWeight: 600,
+              background: '#0f172a', color: '#94a3b8',
+              display: 'inline-flex', alignItems: 'center', userSelect: 'none',
+            }}>
+            📂 Load
+            <input
+              type="file" accept=".wba" style={{ display: 'none' }}
+              onChange={e => { const f = e.target.files?.[0]; if (f) { loadAnalysis(f); e.target.value = '' } }}
+            />
+          </label>
         </div>
       </div>
 
@@ -1628,19 +1804,33 @@ export default function App() {
         {/* Sidebar */}
         <div style={{ width: 265, flexShrink: 0, borderRight: '1px solid #1e293b', padding: 14, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 12 }}>
 
+          {step === 1 && (
+            <SideSection title="Upload Image">
+              <label style={{ display: 'block', cursor: 'pointer', padding: 10, border: '2px dashed #475569', borderRadius: 8, textAlign: 'center', color: '#94a3b8', fontSize: 13 }}>
+                Click or drag &amp; drop (PNG / JPG / TIFF)
+                <input type="file" accept=".tif,.tiff,.png,.jpg,.jpeg,image/*" style={{ display: 'none' }} onChange={handleUpload} />
+              </label>
+              {uploadError && <div style={{ fontSize: 11, color: '#f87171', marginTop: 5, wordBreak: 'break-word' }}>{uploadError}</div>}
+              {imgSrc && <div style={{ fontSize: 11, color: '#22d3ee', marginTop: 5 }}>{imgW}×{imgH} px</div>}
+            </SideSection>
+          )}
+
           {imgSrc && (
-            <SideSection title="Image Adjustments" collapsible>
+            <SideSection title={<>Image Adjustments <span style={{ fontSize: 10, fontWeight: 400, color: '#64748b', textTransform: 'none', letterSpacing: 0 }}>(optional)</span></>} collapsible defaultCollapsed>
               {/* ── Quantitation settings ── */}
               <div style={{ fontSize: 11, color: '#475569', fontWeight: 600, marginBottom: 6, textTransform: 'uppercase', letterSpacing: '0.05em' }}>Signal &amp; quantitation</div>
+              <div style={{ fontSize: 11, marginBottom: 10, padding: '6px 8px', borderRadius: 5, background: '#0f172a', color: invertSignal ? '#86efac' : '#fbbf24', lineHeight: 1.5 }}>
+                {invertSignal
+                  ? '✓ Detected: dark bands on white background'
+                  : '✓ Detected: bright bands on dark background · display auto-inverted'}
+              </div>
               <div style={{ marginBottom: 4 }}>
                 <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, cursor: 'pointer' }}>
                   <input type="checkbox" checked={invertSignal} onChange={e => setInvertSignal(e.target.checked)} />
-                  <span>Dark bands on light background</span>
+                  <span>Dark bands on white background</span>
                 </label>
-                <div style={{ fontSize: 11, marginTop: 3, color: invertSignal ? '#86efac' : '#f97316', paddingLeft: 20 }}>
-                  {invertSignal
-                    ? '✓ Film / ECL — signal = 1 − brightness'
-                    : '⚠ Fluorescent — signal = brightness'}
+                <div style={{ fontSize: 10, marginTop: 3, color: '#64748b', paddingLeft: 20, lineHeight: 1.4 }}>
+                  Quantitation only — does not affect display. Toggle this if you think the detection above is wrong.
                 </div>
               </div>
               <div style={{ marginBottom: 12 }}>
@@ -1687,38 +1877,28 @@ export default function App() {
             </SideSection>
           )}
 
-          {step === 1 && (<>
-            <SideSection title="Upload Image">
-              <label style={{ display: 'block', cursor: 'pointer', padding: 10, border: '2px dashed #475569', borderRadius: 8, textAlign: 'center', color: '#94a3b8', fontSize: 13 }}>
-                Click or drag &amp; drop (PNG / JPG / TIFF)
-                <input type="file" accept=".tif,.tiff,.png,.jpg,.jpeg,image/*" style={{ display: 'none' }} onChange={handleUpload} />
-              </label>
-              {uploadError && <div style={{ fontSize: 11, color: '#f87171', marginTop: 5, wordBreak: 'break-word' }}>{uploadError}</div>}
-              {imgSrc && <div style={{ fontSize: 11, color: '#22d3ee', marginTop: 5 }}>{imgW}×{imgH} px</div>}
-            </SideSection>
-            {imgSrc && (
-              <SideSection title="Draw ROI">
-                <p style={{ fontSize: 12, color: '#94a3b8', lineHeight: 1.6, marginBottom: 6 }}>
-                  Drag on the image to box the blot region. Arrow keys nudge it.
-                </p>
-                {roi ? (<>
-                  <div style={{ fontSize: 11, color: '#22d3ee', marginBottom: 8 }}>ROI: {Math.round(roi.w)} × {Math.round(roi.h)} px</div>
-                  <button onClick={() => setRoi(null)} style={{ ...btnSmall, marginBottom: 6, width: '100%' }}>Redraw ROI</button>
-                  {strips.length === 0 && (
-                    <div style={{ marginBottom: 6 }}>
-                      <button onClick={cropToROI} style={{ ...btnSmall, width: '100%', background: '#431407', color: '#fb923c', border: '1px solid #7c2d12' }}>
-                        Crop image to ROI
-                      </button>
-                      <div style={{ fontSize: 10, color: '#64748b', marginTop: 3, lineHeight: 1.4 }}>
-                        Irreversible — reload image to undo
-                      </div>
+          {imgSrc && step === 1 && (
+            <SideSection title="Draw ROI">
+              <p style={{ fontSize: 12, color: '#94a3b8', lineHeight: 1.6, marginBottom: 6 }}>
+                Drag on the image to box the blot region. Arrow keys nudge it.
+              </p>
+              {roi ? (<>
+                <div style={{ fontSize: 11, color: '#22d3ee', marginBottom: 8 }}>ROI: {Math.round(roi.w)} × {Math.round(roi.h)} px</div>
+                <button onClick={() => setRoi(null)} style={{ ...btnSmall, marginBottom: 6, width: '100%' }}>Redraw ROI</button>
+                {strips.length === 0 && (
+                  <div style={{ marginBottom: 6 }}>
+                    <button onClick={cropToROI} style={{ ...btnSmall, width: '100%', background: '#431407', color: '#fb923c', border: '1px solid #7c2d12' }}>
+                      Crop image to ROI
+                    </button>
+                    <div style={{ fontSize: 10, color: '#64748b', marginTop: 3, lineHeight: 1.4 }}>
+                      Irreversible — reload image to undo
                     </div>
-                  )}
-                  <button onClick={() => setStep(2)} style={{ ...btnPrimary, width: '100%' }}>Next: Antibodies →</button>
-                </>) : <div style={{ fontSize: 11, color: '#64748b', fontStyle: 'italic' }}>No ROI drawn yet</div>}
-              </SideSection>
-            )}
-          </>)}
+                  </div>
+                )}
+                <button onClick={() => setStep(2)} style={{ ...btnPrimary, width: '100%' }}>Next: Antibodies →</button>
+              </>) : <div style={{ fontSize: 11, color: '#64748b', fontStyle: 'italic' }}>No ROI drawn yet</div>}
+            </SideSection>
+          )}
 
           {step === 2 && (
             <SideSection title="Antibody Strips">
@@ -1760,7 +1940,7 @@ export default function App() {
               <div style={{ marginBottom: 8, display: 'flex', gap: 6 }}>
                 <button
                   onClick={() => setReorderMode(m => !m)}
-                  style={{ ...btnSmall, flex: 1, background: reorderMode ? '#1e3a5f' : undefined, color: reorderMode ? '#7dd3fc' : undefined, border: reorderMode ? '1px solid #0ea5e9' : undefined }}>
+                  style={{ ...btnSmall, flex: 1, background: reorderMode ? '#1e3a5f' : undefined, color: reorderMode ? '#7dd3fc' : undefined, border: reorderMode ? '1px solid #0ea5e9' : 'none' }}>
                   {reorderMode ? 'Done reordering' : 'Reorder lanes'}
                 </button>
                 <button
@@ -1940,7 +2120,7 @@ export default function App() {
               </label>
               {useBgSubtract && (<>
                 <p style={{ fontSize: 12, color: '#94a3b8', marginBottom: 8, lineHeight: 1.5 }}>
-                  Background boxes match strip colors. Click to select, then drag or use arrow keys to position.
+                  Background (Bg) boxes match strip colors. Click to select, then drag or use arrow keys to position.
                 </p>
                 {strips.map(strip => (
                   <div key={strip.id} style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 6 }}>
@@ -3063,8 +3243,8 @@ function SimpleTable({ strips, activeLanes, quantResults, imgFileName }: {
   )
 }
 
-function SideSection({ title, children, collapsible }: { title: string; children: React.ReactNode; collapsible?: boolean }) {
-  const [collapsed, setCollapsed] = useState(false)
+function SideSection({ title, children, collapsible, defaultCollapsed }: { title: React.ReactNode; children: React.ReactNode; collapsible?: boolean; defaultCollapsed?: boolean }) {
+  const [collapsed, setCollapsed] = useState(defaultCollapsed ?? false)
   return (
     <div style={{ background: '#1e293b', borderRadius: 8, padding: '12px 14px', border: '1px solid #334155' }}>
       <div
