@@ -683,16 +683,16 @@ export default function App() {
   }, [])
 
   // Drag-and-drop: capture phase on window fires before any element handler or browser default.
-  // processFileRef always points to the latest processFile so the closure is never stale.
-  const processFileRef = useRef<(f: File) => void>(() => {})
+  // handleDropRef always points to the latest handler so the closure is never stale.
+  const handleDropRef = useRef<(files: File[]) => void>(() => {})
   // Set to true during loadAnalysis to prevent auto-detection from overwriting loaded band positions
   const skipDetectionRef = useRef(false)
   useEffect(() => {
     const onDragOver = (e: DragEvent) => { e.preventDefault(); e.stopPropagation() }
     const onDrop = (e: DragEvent) => {
       e.preventDefault(); e.stopPropagation()
-      const file = e.dataTransfer?.files?.[0]
-      if (file) processFileRef.current(file)
+      const files = Array.from(e.dataTransfer?.files ?? [])
+      if (files.length) handleDropRef.current(files)
     }
     window.addEventListener('dragover', onDragOver, { capture: true })
     window.addEventListener('drop', onDrop, { capture: true })
@@ -785,8 +785,33 @@ export default function App() {
     }
   }
 
-  // Keep processFileRef current so the native drag-and-drop useEffect (above) never has a stale closure
-  processFileRef.current = processFile
+  // Keep handleDropRef current so the native drag-and-drop useEffect (above) never has a stale closure
+  handleDropRef.current = async (files: File[]) => {
+    setUploadError(null)
+    try {
+      const allImages: StackImage[] = []
+      for (const file of files) {
+        allImages.push(...(await buildStackImages(file)))
+      }
+      if (!allImages.length) return
+      if (allImages.length > 1) {
+        const refW = allImages[0].rawPixelW, refH = allImages[0].rawPixelH
+        const mismatch = allImages.find(si => si.rawPixelW !== refW || si.rawPixelH !== refH)
+        if (mismatch) {
+          setUploadError(
+            `Stack error: all images must have the same dimensions. ` +
+            `"${allImages[0].fileName}" is ${refW}×${refH} px but ` +
+            `"${mismatch.fileName}" is ${mismatch.rawPixelW}×${mismatch.rawPixelH} px.`
+          )
+          return
+        }
+      }
+      freshLoad(allImages)
+    } catch (err) {
+      console.error('[WB] drop error:', err)
+      setUploadError(err instanceof Error ? err.message : String(err))
+    }
+  }
 
   // Upload handler — supports selecting multiple files at once (loaded as a stack).
   const handleUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -896,16 +921,12 @@ export default function App() {
     const rw = Math.round(roi.w), rh = Math.round(roi.h)
     if (rw < 4 || rh < 4) return
 
-    // Crop the display image into a new canvas
-    const cropCanvas = document.createElement('canvas')
-    cropCanvas.width = rw; cropCanvas.height = rh
-    const ctx = cropCanvas.getContext('2d')!
-    ctx.drawImage(loadedImgRef.current, -rx, -ry)
-    loadedImgRef.current = cropCanvas
-
-    // Crop raw channel arrays if present
-    if (rawChannelR && rawChannelG && rawChannelB && rawPixelW > 0) {
-      const pw = rawPixelW
+    // Helper: apply the same crop to any StackImage
+    const cropSI = (si: StackImage): StackImage => {
+      const cc = document.createElement('canvas')
+      cc.width = rw; cc.height = rh
+      cc.getContext('2d')!.drawImage(si.loadedImg, -rx, -ry)
+      const pw = si.rawPixelW
       const newR = new Float32Array(rw * rh)
       const newG = new Float32Array(rw * rh)
       const newB = new Float32Array(rw * rh)
@@ -913,18 +934,51 @@ export default function App() {
         for (let x = 0; x < rw; x++) {
           const src = (ry + y) * pw + (rx + x)
           const dst = y * rw + x
-          newR[dst] = rawChannelR[src]
-          newG[dst] = rawChannelG[src]
-          newB[dst] = rawChannelB[src]
+          newR[dst] = si.rawChannelR[src] ?? 0
+          newG[dst] = si.rawChannelG[src] ?? 0
+          newB[dst] = si.rawChannelB[src] ?? 0
         }
       }
-      setRawChannelR(newR); setRawChannelG(newG); setRawChannelB(newB)
-      setRawPixelW(rw); setRawPixelH(rh)
+      return { ...si, loadedImg: cc, imgSrc: cc.toDataURL(), rawChannelR: newR, rawChannelG: newG, rawChannelB: newB, rawPixelW: rw, rawPixelH: rh }
     }
 
+    const currentSIs = stackImagesRef.current
+    if (currentSIs.length > 0) {
+      // Stack: crop every image so switching away and back stays consistent
+      const cropped = currentSIs.map(cropSI)
+      setStackImages(cropped)
+      const cur = cropped[currentStackIdx]
+      loadedImgRef.current = cur.loadedImg
+      setRawChannelR(cur.rawChannelR); setRawChannelG(cur.rawChannelG); setRawChannelB(cur.rawChannelB)
+      setImgSrc(cur.imgSrc)
+    } else {
+      // Single image (loaded from .wba or pre-stack) — original behavior
+      const cc = document.createElement('canvas')
+      cc.width = rw; cc.height = rh
+      cc.getContext('2d')!.drawImage(loadedImgRef.current, -rx, -ry)
+      loadedImgRef.current = cc
+      if (rawChannelR && rawChannelG && rawChannelB && rawPixelW > 0) {
+        const pw = rawPixelW
+        const newR = new Float32Array(rw * rh)
+        const newG = new Float32Array(rw * rh)
+        const newB = new Float32Array(rw * rh)
+        for (let y = 0; y < rh; y++) {
+          for (let x = 0; x < rw; x++) {
+            const src = (ry + y) * pw + (rx + x)
+            const dst = y * rw + x
+            newR[dst] = rawChannelR[src]
+            newG[dst] = rawChannelG[src]
+            newB[dst] = rawChannelB[src]
+          }
+        }
+        setRawChannelR(newR); setRawChannelG(newG); setRawChannelB(newB)
+      }
+      setImgSrc(cc.toDataURL())
+    }
+
+    setRawPixelW(rw); setRawPixelH(rh)
     setImgW(rw); setImgH(rh)
     setRoi({ x: 0, y: 0, w: rw, h: rh })
-    setImgSrc(cropCanvas.toDataURL())
   }
 
   function getBandInfo(strip: Strip, gi: number, r: ROI) {
@@ -1639,7 +1693,7 @@ export default function App() {
         const info = getBandInfo(strip, idx, roi)
         return rotatedBoxTotal(rawPixels, pw, ph, info.cx, info.cy, info.w, info.h, info.rotation, invertSignal)
       })
-      const bgSub = bgTotal > 0 ? rawTotals.map(t => Math.max(0, t - bgTotal)) : rawTotals
+      const bgSub = bgTotal > 0 ? rawTotals.map(t => t - bgTotal) : rawTotals
       stripData.set(strip.id, { bgTotal, rawTotals, bgSub })
     }
 
@@ -1741,7 +1795,7 @@ export default function App() {
           const info = getBandInfo(strip, idx, roi)
           return rotatedBoxTotal(rawPix, pw, ph, info.cx, info.cy, info.w, info.h, info.rotation, invertSignal)
         })
-        const bgSub = bgTotal > 0 ? rawTotals.map(t => Math.max(0, t - bgTotal)) : rawTotals
+        const bgSub = bgTotal > 0 ? rawTotals.map(t => t - bgTotal) : rawTotals
         stripData.set(strip.id, { bgTotal, rawTotals, bgSub })
       }
 
@@ -1910,6 +1964,11 @@ export default function App() {
         <div onClick={() => setSaveModalOpen(false)} style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.6)', zIndex: 1000, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
           <div onClick={e => e.stopPropagation()} style={{ background: '#1e293b', border: '1px solid #334155', borderRadius: 10, padding: '24px 28px', width: 360, color: '#e2e8f0' }}>
             <div style={{ fontSize: 14, fontWeight: 700, marginBottom: 14, color: '#7dd3fc' }}>Save Analysis</div>
+            {stackImages.length > 1 && (
+              <div style={{ fontSize: 11, color: '#fbbf24', background: '#422006', border: '1px solid #92400e', borderRadius: 6, padding: '7px 10px', marginBottom: 14, lineHeight: 1.5 }}>
+                Note: only the currently displayed image will be saved. The other {stackImages.length - 1} image{stackImages.length - 1 !== 1 ? 's' : ''} in the stack and any strip assignments will not be included. Re-add them after loading.
+              </div>
+            )}
             <div style={{ fontSize: 12, color: '#94a3b8', marginBottom: 8 }}>File name <span style={{ color: '#475569' }}>(without extension)</span></div>
             <div style={{ display: 'flex', alignItems: 'center', gap: 0, marginBottom: 18 }}>
               <input
@@ -2164,7 +2223,7 @@ export default function App() {
 
           {imgSrc && step === 1 && (
             <SideSection title="Draw ROI">
-              <p style={{ fontSize: 12, color: '#94a3b8', lineHeight: 1.6, marginBottom: 6 }}>
+              <p style={{ fontSize: 10, color: '#94a3b8', lineHeight: 1.5, marginBottom: 6 }}>
                 Draw a rectangle that encloses all the bands you want to analyze — top to bottom across all antibody strips, and left to right across all lanes. You will divide this region into individual strips (one per antibody) in the next step. Once placed, drag the handles at the midpoint of each edge to resize the ROI, or use the arrow keys to nudge it. If your original image is large, you can crop it to the ROI to make the canvas easier to work with.
               </p>
               {roi ? (<>
@@ -2190,6 +2249,7 @@ export default function App() {
               <p style={{ fontSize: 12, color: '#94a3b8', lineHeight: 1.5, marginBottom: 8 }}>List antibodies top-to-bottom, one per line.</p>
               <textarea value={antibodyInput} onChange={e => setAntibodyInput(e.target.value)}
                 placeholder={"RAPTOR\nmTOR\nRagA\nSestrin2"} rows={7}
+                className="antibody-input"
                 style={{ ...inputStyle, resize: 'vertical', width: '100%' }} />
               <button onClick={generateStrips} style={{ ...btnPrimary, width: '100%', marginTop: 8 }}>Draw strips</button>
               {strips.length > 0 && (<>
@@ -2338,46 +2398,6 @@ export default function App() {
               )}
             </SideSection>
 
-            {stackImages.length > 1 && strips.length > 0 && (
-              <SideSection title="Stack Selection" collapsible>
-                {/* Counter */}
-                <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 10, color: stripSelection.size === strips.length ? '#4ade80' : '#f97316' }}>
-                  {stripSelection.size} / {strips.length} strips assigned
-                </div>
-                {/* Per-strip dropdown */}
-                {strips.map(s => (
-                  <div key={s.id} style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 6 }}>
-                    <div style={{ width: 8, height: 8, borderRadius: 2, background: s.color, flexShrink: 0 }} />
-                    <span style={{ fontSize: 11, flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{s.name}</span>
-                    <select
-                      value={stripSelection.get(s.id) ?? ''}
-                      onChange={e => {
-                        const val = e.target.value
-                        setStripSelection(prev => {
-                          const next = new Map(prev)
-                          if (val) next.set(s.id, val); else next.delete(s.id)
-                          return next
-                        })
-                      }}
-                      style={{ ...inputStyle, fontSize: 10, padding: '2px 4px', width: 110, flexShrink: 0 }}>
-                      <option value="">— none —</option>
-                      {stackImages.map((si, idx) => (
-                        <option key={si.id} value={si.id}>Img {idx + 1}: {si.fileName.length > 14 ? si.fileName.slice(0, 12) + '…' : si.fileName}</option>
-                      ))}
-                    </select>
-                  </div>
-                ))}
-                {/* Add more images */}
-                <div style={{ borderTop: '1px solid #1e293b', marginTop: 8, paddingTop: 8 }}>
-                  <label style={{ display: 'block', cursor: 'pointer' }}>
-                    <div style={{ ...btnSmall, width: '100%', textAlign: 'center', fontSize: 11 }}>+ Add image(s) to stack</div>
-                    <input type="file" multiple accept=".tif,.tiff,.png,.jpg,.jpeg,image/*" style={{ display: 'none' }} onChange={handleAddToStack} />
-                  </label>
-                  {uploadError && <div style={{ fontSize: 10, color: '#f87171', marginTop: 4, wordBreak: 'break-word' }}>{uploadError}</div>}
-                </div>
-              </SideSection>
-            )}
-
             <SideSection title="Band Detection & Approval" collapsible>
               <button onClick={runDetection} disabled={detecting}
                 style={{ ...btnPrimary, width: '100%', opacity: detecting ? 0.6 : 1, marginBottom: 12 }}>
@@ -2469,6 +2489,49 @@ export default function App() {
                 ))}
               </>)}
             </SideSection>
+
+            {stackImages.length > 1 && strips.length > 0 && (
+              <SideSection title="Curated Strip Export" collapsible>
+                <p style={{ fontSize: 10, color: '#94a3b8', lineHeight: 1.5, marginBottom: 10 }}>
+                  For each antibody strip, choose which image in the stack to use for the final export. For example, use a short-exposure image for bright bands and a long-exposure image for faint ones. The curated table below will show only the strips you assign here.
+                </p>
+                {/* Counter */}
+                <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 10, color: stripSelection.size === strips.length ? '#4ade80' : '#f97316' }}>
+                  {stripSelection.size} / {strips.length} strips assigned
+                </div>
+                {/* Per-strip dropdown */}
+                {strips.map(s => (
+                  <div key={s.id} style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 6 }}>
+                    <div style={{ width: 8, height: 8, borderRadius: 2, background: s.color, flexShrink: 0 }} />
+                    <span style={{ fontSize: 11, flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{s.name}</span>
+                    <select
+                      value={stripSelection.get(s.id) ?? ''}
+                      onChange={e => {
+                        const val = e.target.value
+                        setStripSelection(prev => {
+                          const next = new Map(prev)
+                          if (val) next.set(s.id, val); else next.delete(s.id)
+                          return next
+                        })
+                      }}
+                      style={{ ...inputStyle, fontSize: 10, padding: '2px 4px', width: 110, flexShrink: 0 }}>
+                      <option value="">— none —</option>
+                      {stackImages.map((si, idx) => (
+                        <option key={si.id} value={si.id}>Img {idx + 1}: {si.fileName.length > 14 ? si.fileName.slice(0, 12) + '…' : si.fileName}</option>
+                      ))}
+                    </select>
+                  </div>
+                ))}
+                {/* Add more images */}
+                <div style={{ borderTop: '1px solid #1e293b', marginTop: 8, paddingTop: 8 }}>
+                  <label style={{ display: 'block', cursor: 'pointer' }}>
+                    <div style={{ ...btnSmall, width: '100%', textAlign: 'center', fontSize: 11 }}>+ Add image(s) to stack</div>
+                    <input type="file" multiple accept=".tif,.tiff,.png,.jpg,.jpeg,image/*" style={{ display: 'none' }} onChange={handleAddToStack} />
+                  </label>
+                  {uploadError && <div style={{ fontSize: 10, color: '#f87171', marginTop: 4, wordBreak: 'break-word' }}>{uploadError}</div>}
+                </div>
+              </SideSection>
+            )}
           </>)}
         </div>
 
@@ -2518,24 +2581,33 @@ export default function App() {
             <SimpleTable strips={strips} activeLanes={activeLanes} quantResults={quantResults} imgFileName={imgFileName} />
             {stackQuantResults !== null && stripSelection.size > 0 && (() => {
               const baseFileName = stackImages[0]?.fileName ?? imgFileName
+              // Pre-compute items so both the preview and buildRows use the same resolved data
+              const curatedItems = strips
+                .map(s => {
+                  const imgId = stripSelection.get(s.id)
+                  if (!imgId) return null
+                  const si = stackImages.find(x => x.id === imgId)
+                  const qr = stackQuantResults.get(imgId)?.get(s.id)
+                  if (!si || !qr) return null
+                  return { strip: s, si, qr }
+                })
+                .filter((x): x is { strip: Strip; si: StackImage; qr: QuantResult } => x !== null)
               return (
                 <div style={{ marginTop: 16, padding: '10px 14px', background: '#1e293b', borderRadius: 8, border: '1px solid #334155' }}>
                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8 }}>
                     <span style={{ fontSize: 12, fontWeight: 600, color: '#7dd3fc' }}>
-                      Curated Stack Export — {stripSelection.size} strip{stripSelection.size !== 1 ? 's' : ''} selected
+                      Curated Strip Export — {curatedItems.length}/{strips.length} strips with data
                     </span>
                     <ExportCSV
                       defaultFilename={`${baseFileName}_curated_stack`}
                       buildRows={() => {
-                        const laneHeaders = activeLanes.map(l => l.label || '?')
+                        const laneHeaders = activeLanes.map((l, i) => {
+                          const lbl = l.label ? `Lane ${i + 1} / ${l.label}` : `Lane ${i + 1}`
+                          return l.concentration !== null ? `${lbl} (${l.concentration} ${l.unit})` : lbl
+                        })
                         const rows: string[][] = [['Source Image', 'Antibody', 'Metric', 'Background', ...laneHeaders]]
-                        for (const strip of strips) {
-                          const imgId = stripSelection.get(strip.id)
-                          if (!imgId) continue
-                          const si = stackImages.find(s => s.id === imgId)
-                          const qr = stackQuantResults.get(imgId)?.get(strip.id)
-                          if (!si || !qr) continue
-                          const fmt = (n: number) => Number.isFinite(n) ? n.toFixed(4) : ''
+                        const fmt = (n: number) => Number.isFinite(n) ? n.toFixed(3) : ''
+                        for (const { strip, si, qr } of curatedItems) {
                           rows.push([si.fileName, strip.name, 'Raw Total', fmt(qr.bgTotal), ...qr.rawTotals.map(fmt)])
                           rows.push([si.fileName, strip.name, 'BG Subtracted', fmt(qr.bgTotal), ...qr.bgSubValues.map(fmt)])
                           rows.push([si.fileName, strip.name, 'Normalized', '', ...qr.signals.map(fmt)])
@@ -2544,18 +2616,53 @@ export default function App() {
                       }}
                     />
                   </div>
-                  <div style={{ fontSize: 10, color: '#64748b' }}>
-                    {strips.map(s => {
-                      const imgId = stripSelection.get(s.id)
-                      const si = stackImages.find(x => x.id === imgId)
-                      return (
-                        <span key={s.id} style={{ display: 'inline-flex', alignItems: 'center', gap: 3, marginRight: 10 }}>
-                          <span style={{ width: 7, height: 7, borderRadius: 1, background: s.color, display: 'inline-block' }} />
-                          {s.name}: {si ? `Img ${stackImages.indexOf(si) + 1}` : '—'}
-                        </span>
-                      )
-                    })}
-                  </div>
+                  {curatedItems.length === 0 ? (
+                    <div style={{ fontSize: 11, color: '#f87171' }}>No data found — ensure all selected strips are approved and the stack images share the same dimensions.</div>
+                  ) : (
+                    <div style={{ overflowX: 'auto', paddingBottom: 14 }}>
+                      <table style={{ fontSize: 10, borderCollapse: 'collapse', width: '100%' }}>
+                        <thead>
+                          <tr>
+                            <th style={{ textAlign: 'left', padding: '3px 6px', color: '#64748b', borderBottom: '1px solid #334155', whiteSpace: 'nowrap' }}>Image</th>
+                            <th style={{ textAlign: 'left', padding: '3px 6px', color: '#64748b', borderBottom: '1px solid #334155', whiteSpace: 'nowrap' }}>Antibody</th>
+                            <th style={{ textAlign: 'left', padding: '3px 6px', color: '#64748b', borderBottom: '1px solid #334155', whiteSpace: 'nowrap' }}>Metric</th>
+                            {activeLanes.map(l => (
+                              <th key={l.id} style={{ textAlign: 'right', padding: '3px 6px', color: '#64748b', borderBottom: '1px solid #334155', whiteSpace: 'nowrap' }}>{l.label || '?'}</th>
+                            ))}
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {curatedItems.flatMap(({ strip, si, qr }) => [
+                            <tr key={`${strip.id}-raw`}>
+                              <td style={{ padding: '3px 6px', color: '#94a3b8', whiteSpace: 'nowrap' }}>{si.fileName}</td>
+                              <td style={{ padding: '3px 6px', whiteSpace: 'nowrap' }}>
+                                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                                  <span style={{ width: 6, height: 6, borderRadius: 1, background: strip.color, flexShrink: 0, display: 'inline-block' }} />
+                                  <span style={{ color: strip.color }}>{strip.name}</span>
+                                </span>
+                              </td>
+                              <td style={{ padding: '3px 6px', color: '#64748b', whiteSpace: 'nowrap' }}>Raw</td>
+                              {qr.rawTotals.map((v, i) => (
+                                <td key={i} style={{ textAlign: 'right', padding: '3px 6px', color: '#94a3b8' }}>
+                                  {Number.isFinite(v) ? v.toFixed(0) : '—'}
+                                </td>
+                              ))}
+                            </tr>,
+                            <tr key={`${strip.id}-norm`} style={{ borderBottom: '1px solid #1e293b' }}>
+                              <td style={{ padding: '3px 6px' }} />
+                              <td style={{ padding: '3px 6px' }} />
+                              <td style={{ padding: '3px 6px', color: '#64748b', whiteSpace: 'nowrap' }}>Normalized</td>
+                              {qr.signals.map((v, i) => (
+                                <td key={i} style={{ textAlign: 'right', padding: '3px 6px', color: '#e2e8f0' }}>
+                                  {Number.isFinite(v) ? v.toFixed(3) : '—'}
+                                </td>
+                              ))}
+                            </tr>,
+                          ])}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
                 </div>
               )
             })()}
@@ -3500,7 +3607,7 @@ function DataTable({ strips, activeLanes, quantResults, imgFileName }: {
   }
   const buildRows = () => {
     const laneHeaders = activeLanes.map((l, i) => {
-      const lbl = l.label || `Lane ${i + 1}`
+      const lbl = l.label ? `Lane ${i + 1} / ${l.label}` : `Lane ${i + 1}`
       return l.concentration !== null ? `${lbl} (${l.concentration} ${l.unit})` : lbl
     })
     const rows: string[][] = [['Antibody', 'Metric', 'Background', ...laneHeaders]]
@@ -3512,7 +3619,7 @@ function DataTable({ strips, activeLanes, quantResults, imgFileName }: {
       rows.push([strip.name, 'After background sub', '',
         ...(qr ? qr.bgSubValues.map(v => v >= 10 ? v.toFixed(0) : v.toFixed(1)) : activeLanes.map(() => ''))])
       rows.push([strip.name, 'Signal (normalized)', '',
-        ...(qr ? qr.signals.map(v => v.toFixed(4)) : activeLanes.map(() => ''))])
+        ...(qr ? qr.signals.map(v => v.toFixed(3)) : activeLanes.map(() => ''))])
     })
     return rows
   }
@@ -3569,7 +3676,7 @@ function DataTable({ strips, activeLanes, quantResults, imgFileName }: {
                         : <span style={{ color: '#f59e0b' }}>Signal <span style={{ fontSize: 9 }}>(no ctrl lane)</span></span>}
                   </td>
                   <td style={{ ...cell, color: '#64748b' }}>—</td>
-                  {qr ? qr.signals.map((v, i) => <td key={i} style={{ ...cell, color: '#86efac' }}>{v.toFixed(4)}</td>)
+                  {qr ? qr.signals.map((v, i) => <td key={i} style={{ ...cell, color: '#86efac' }}>{v.toFixed(3)}</td>)
                     : activeLanes.map((_, i) => <td key={i} style={cell}>—</td>)}
                 </tr>
               </React.Fragment>
@@ -3597,7 +3704,7 @@ function SimpleTable({ strips, activeLanes, quantResults, imgFileName }: {
   }
   const buildRows = () => {
     const laneHeaders = activeLanes.map((l, i) => {
-      const lbl = l.label || `Lane ${i + 1}`
+      const lbl = l.label ? `Lane ${i + 1} / ${l.label}` : `Lane ${i + 1}`
       return l.concentration !== null ? `${lbl} (${l.concentration} ${l.unit})` : lbl
     })
     const rows: string[][] = [['Antibody', ...laneHeaders]]
