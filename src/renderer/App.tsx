@@ -6,7 +6,7 @@ import UTIF from 'utif'
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
-type ConcentrationUnit = 'nM' | 'uM' | 'mM' | 'mg/mL' | 'ug/mL' | 'ng/mL' | '%' | 'x' | 'min' | 'hr' | 'custom'
+type ConcentrationUnit = 'unit' | 'none' | 'nM' | 'uM' | 'mM' | 'mg/mL' | 'ug/mL' | 'ng/mL' | '%' | 'x' | 'min' | 'hr' | 'custom'
 type FitType = '4pl' | '3pl' | 'linear' | 'log-linear'
 type ChannelMode = 'avg' | 'lum' | 'r' | 'g' | 'b'
 
@@ -49,6 +49,21 @@ type PlotAxisSettings = {
 }
 const defaultAxis: PlotAxisSettings = { yMin: 0, yMax: null, yNdiv: null, xMin: null, xMax: null, xNdiv: null }
 
+interface StackImage {
+  id: string
+  fileName: string
+  imgSrc: string
+  loadedImg: HTMLImageElement | HTMLCanvasElement
+  rawChannelR: Float32Array
+  rawChannelG: Float32Array
+  rawChannelB: Float32Array
+  rawPixelW: number
+  rawPixelH: number
+  bitDepth: number
+  isColorImage: boolean
+  medianBrightness: number   // for polarity auto-detect on first load
+}
+
 // ─── Constants ────────────────────────────────────────────────────────────────
 
 const STRIP_COLORS = [
@@ -62,7 +77,9 @@ const SERIES_COLORS = ['#60a5fa', '#fb923c', '#4ade80', '#e879f9', '#fb7185', '#
 const SERIES_SYMBOLS = ['circle', 'square', 'diamond', 'triangle-up', 'cross', 'x', 'pentagon', 'star'] as const
 
 type Series = { id: string; name: string }
-const UNIT_OPTIONS: ConcentrationUnit[] = ['nM', 'uM', 'mM', 'mg/mL', 'ug/mL', 'ng/mL', '%', 'x', 'min', 'hr', 'custom']
+const UNIT_OPTIONS: ConcentrationUnit[] = ['unit', 'none', 'nM', 'uM', 'mM', 'mg/mL', 'ug/mL', 'ng/mL', '%', 'x', 'min', 'hr', 'custom']
+const CONC_UNITS = new Set(['nM', 'uM', 'mM', 'mg/mL', 'ug/mL', 'ng/mL'])
+const TIME_UNITS = new Set(['min', 'hr'])
 
 function uid() { return Math.random().toString(36).slice(2, 9) }
 
@@ -395,6 +412,129 @@ function rotatedBoxTotal(
   return sum
 }
 
+// ─── Stack image builder ───────────────────────────────────────────────────────
+// Standalone async helper — extracts pixel channels from a File and returns one
+// StackImage per image (multi-page TIFFs produce one entry per page).
+
+async function buildStackImages(file: File): Promise<StackImage[]> {
+  const baseName = file.name.replace(/\.[^/.]+$/, '')
+  const isTiff = /\.(tif{1,2})$/i.test(file.name)
+
+  if (isTiff) {
+    const buffer = await file.arrayBuffer()
+    const headerBytes = new Uint8Array(buffer, 0, 2)
+    const isLE = headerBytes[0] === 0x49 && headerBytes[1] === 0x49
+    const ifds = UTIF.decode(buffer)
+    if (!ifds?.length) throw new Error('UTIF found no IFDs in this file')
+    const pageCount = ifds.length
+    const result: StackImage[] = []
+
+    for (let pageIdx = 0; pageIdx < pageCount; pageIdx++) {
+      UTIF.decodeImage(buffer, ifds[pageIdx], ifds)
+      const ifd = ifds[pageIdx]
+      if (!ifd.data?.length) throw new Error(`Page ${pageIdx + 1}: UTIF decodeImage produced no pixel data`)
+      const w = ifd.width, h = ifd.height
+      if (!w || !h) throw new Error(`Page ${pageIdx + 1}: Invalid TIFF dimensions: ${w}×${h}`)
+
+      const bps = ifd.t258?.[0] ?? 8
+      const spp = ifd.t277?.[0] ?? 1
+      const maxVal = Math.pow(2, bps) - 1
+      const bytesPerSample = bps <= 8 ? 1 : 2
+      const bytesPerPixel = bytesPerSample * spp
+      const src = ifd.data
+      const r_ch = new Float32Array(w * h)
+      const g_ch = new Float32Array(w * h)
+      const b_ch = new Float32Array(w * h)
+
+      if (bps <= 8) {
+        for (let i = 0; i < w * h; i++) {
+          const off = i * bytesPerPixel
+          if (spp === 1) { r_ch[i] = g_ch[i] = b_ch[i] = src[off] / maxVal }
+          else { r_ch[i] = src[off] / maxVal; g_ch[i] = src[off + 1] / maxVal; b_ch[i] = src[off + 2] / maxVal }
+        }
+      } else {
+        const dv = new DataView(src.buffer, src.byteOffset, src.byteLength)
+        for (let i = 0; i < w * h; i++) {
+          const byteOff = i * bytesPerPixel
+          if (spp === 1) { r_ch[i] = g_ch[i] = b_ch[i] = dv.getUint16(byteOff, isLE) / maxVal }
+          else {
+            r_ch[i] = dv.getUint16(byteOff, isLE) / maxVal
+            g_ch[i] = dv.getUint16(byteOff + bytesPerSample, isLE) / maxVal
+            b_ch[i] = dv.getUint16(byteOff + 2 * bytesPerSample, isLE) / maxVal
+          }
+        }
+      }
+
+      const pixCount = w * h
+      const sorted = Float32Array.from(r_ch).sort()
+      const loPerc = sorted[Math.max(0, Math.floor(pixCount * 0.005))]
+      const hiPerc = sorted[Math.min(pixCount - 1, Math.floor(pixCount * 0.995))]
+      const scale = 255 / (hiPerc - loPerc || 1e-6)
+      const offCanvas = document.createElement('canvas')
+      offCanvas.width = w; offCanvas.height = h
+      const ctx2d = offCanvas.getContext('2d')!
+      const imageData = ctx2d.createImageData(w, h)
+      for (let i = 0; i < pixCount; i++) {
+        const vR = Math.max(0, Math.min(255, (r_ch[i] - loPerc) * scale)) | 0
+        const base = i * 4
+        imageData.data[base] = vR
+        imageData.data[base + 1] = spp > 1 ? (Math.max(0, Math.min(255, (g_ch[i] - loPerc) * scale)) | 0) : vR
+        imageData.data[base + 2] = spp > 1 ? (Math.max(0, Math.min(255, (b_ch[i] - loPerc) * scale)) | 0) : vR
+        imageData.data[base + 3] = 255
+      }
+      ctx2d.putImageData(imageData, 0, 0)
+
+      const fileName = pageCount > 1 ? `${baseName} (page ${pageIdx + 1})` : baseName
+      result.push({
+        id: uid(),
+        fileName,
+        imgSrc: offCanvas.toDataURL(),
+        loadedImg: offCanvas,
+        rawChannelR: r_ch, rawChannelG: g_ch, rawChannelB: b_ch,
+        rawPixelW: w, rawPixelH: h,
+        bitDepth: bps, isColorImage: spp > 1,
+        medianBrightness: sorted[Math.floor(pixCount * 0.5)],
+      })
+    }
+    return result
+  }
+
+  // PNG / JPG — wrap img.onload in a Promise
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(file)
+    const img = new Image()
+    img.onload = () => {
+      const w = img.naturalWidth, h = img.naturalHeight
+      const offCanvas = document.createElement('canvas')
+      offCanvas.width = w; offCanvas.height = h
+      const ctx = offCanvas.getContext('2d')!
+      ctx.drawImage(img, 0, 0)
+      const data = ctx.getImageData(0, 0, w, h).data
+      const r_ch = new Float32Array(w * h)
+      const g_ch = new Float32Array(w * h)
+      const b_ch = new Float32Array(w * h)
+      for (let i = 0; i < w * h; i++) {
+        r_ch[i] = data[i * 4] / 255
+        g_ch[i] = data[i * 4 + 1] / 255
+        b_ch[i] = data[i * 4 + 2] / 255
+      }
+      const r_sorted = Float32Array.from(r_ch).sort()
+      resolve([{
+        id: uid(),
+        fileName: baseName,
+        imgSrc: url,
+        loadedImg: img,
+        rawChannelR: r_ch, rawChannelG: g_ch, rawChannelB: b_ch,
+        rawPixelW: w, rawPixelH: h,
+        bitDepth: 8, isColorImage: true,
+        medianBrightness: r_sorted[Math.floor(w * h * 0.5)],
+      }])
+    }
+    img.onerror = () => reject(new Error('Could not load image — is it a valid PNG/JPG?'))
+    img.src = url
+  })
+}
+
 // ─── App ──────────────────────────────────────────────────────────────────────
 
 type Step = 1 | 2 | 3
@@ -439,6 +579,7 @@ export default function App() {
   const [invertDisplay, setInvertDisplay] = useState(false)
   const [viewOriginal, setViewOriginal] = useState(false)
   const [showSaturation, setShowSaturation] = useState(false)
+  const [adjustedImgVersion, setAdjustedImgVersion] = useState(0)
   const [useBgSubtract, setUseBgSubtract] = useState(false)
   const [showDoseResponse, setShowDoseResponse] = useState(false)
   const [plotType, setPlotType] = useState<'scatter' | 'bar'>('scatter')
@@ -451,6 +592,9 @@ export default function App() {
   const [plotAxisSettings, setPlotAxisSettings] = useState<Map<string, PlotAxisSettings>>(new Map())
   const [saveModalOpen, setSaveModalOpen] = useState(false)
   const [saveFileName, setSaveFileName] = useState('')
+  const [stackImages, setStackImages] = useState<StackImage[]>([])
+  const [currentStackIdx, setCurrentStackIdx] = useState(0)
+  const [stripSelection, setStripSelection] = useState<Map<string, string>>(new Map()) // stripId → stackImage.id
 
   type DragState =
     | { type: 'roi'; x0: number; y0: number; x1: number; y1: number }
@@ -498,6 +642,8 @@ export default function App() {
   const rawChannelBRef = useRef<Float32Array | null>(null); rawChannelBRef.current = rawChannelB
   const rawPixelWRef = useRef(0); rawPixelWRef.current = rawPixelW
   const rawPixelHRef = useRef(0); rawPixelHRef.current = rawPixelH
+  const adjustedImgRef = useRef<HTMLCanvasElement | null>(null)
+  const stackImagesRef = useRef<StackImage[]>([]); stackImagesRef.current = stackImages
 
   // Derive the grayscale quantitation array from raw channel data + current channel mode.
   // Changing channelMode gives a new Float32Array reference, triggering quantResults recompute.
@@ -606,155 +752,125 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKey)
   }, [])
 
-  // Core file processing — called by click-upload and native drag-and-drop handler
+  // Apply a stack of images as a fresh load — resets all analysis state.
+  const freshLoad = (images: StackImage[]) => {
+    const first = images[0]
+    const isFilmScan = first.medianBrightness > 0.5
+    setInvertSignal(isFilmScan)
+    setInvertDisplay(!isFilmScan)
+    loadedImgRef.current = first.loadedImg
+    setImgSrc(first.imgSrc)
+    setImgFileName(first.fileName)
+    setImgW(first.rawPixelW); setImgH(first.rawPixelH)
+    setRawChannelR(first.rawChannelR); setRawChannelG(first.rawChannelG); setRawChannelB(first.rawChannelB)
+    setRawPixelW(first.rawPixelW); setRawPixelH(first.rawPixelH)
+    setBitDepth(first.bitDepth); setIsColorImage(first.isColorImage)
+    setRoi(null); setStrips([]); setLanes([]); setStep(1)
+    setBrightness(100); setContrast(100)
+    setStackImages(images)
+    setCurrentStackIdx(0)
+    setStripSelection(new Map())
+  }
+
+  // Core file processing — called by click-upload and native drag-and-drop handler.
+  // Always performs a fresh load (resets analysis state).
   const processFile = async (file: File) => {
     setUploadError(null)
-    setImgFileName(file.name.replace(/\.[^/.]+$/, ''))
-
-    const isTiff = /\.(tif{1,2})$/i.test(file.name)
-
-    if (isTiff) {
-      try {
-        const buffer = await file.arrayBuffer()
-
-        // Read TIFF byte-order mark: 'II' (0x4949) = little-endian, 'MM' (0x4D4D) = big-endian
-        const headerBytes = new Uint8Array(buffer, 0, 2)
-        const isLE = headerBytes[0] === 0x49 && headerBytes[1] === 0x49
-
-        const ifds = UTIF.decode(buffer)
-        if (!ifds?.length) throw new Error('UTIF found no IFDs in this file')
-
-        UTIF.decodeImage(buffer, ifds[0], ifds)
-        const ifd = ifds[0]
-        if (!ifd.data?.length) throw new Error('UTIF decodeImage produced no pixel data (ifd.data is empty)')
-
-        const w = ifd.width, h = ifd.height
-        if (!w || !h) throw new Error(`Invalid TIFF dimensions: ${w}×${h}`)
-
-        const bps = ifd.t258?.[0] ?? 8
-        const spp = ifd.t277?.[0] ?? 1
-        setBitDepth(bps)
-
-        // Extract per-channel normalized (0–1) Float32 arrays
-        const maxVal = Math.pow(2, bps) - 1
-        const bytesPerSample = bps <= 8 ? 1 : 2
-        const bytesPerPixel = bytesPerSample * spp
-        const src = ifd.data
-        const r_ch = new Float32Array(w * h)
-        const g_ch = new Float32Array(w * h)
-        const b_ch = new Float32Array(w * h)
-
-        if (bps <= 8) {
-          for (let i = 0; i < w * h; i++) {
-            const off = i * bytesPerPixel
-            if (spp === 1) {
-              r_ch[i] = g_ch[i] = b_ch[i] = src[off] / maxVal
-            } else {
-              r_ch[i] = src[off] / maxVal
-              g_ch[i] = src[off + 1] / maxVal
-              b_ch[i] = src[off + 2] / maxVal
-            }
-          }
-        } else {
-          // 16-bit: respect the TIFF's native byte order
-          const dv = new DataView(src.buffer, src.byteOffset, src.byteLength)
-          for (let i = 0; i < w * h; i++) {
-            const byteOff = i * bytesPerPixel
-            if (spp === 1) {
-              r_ch[i] = g_ch[i] = b_ch[i] = dv.getUint16(byteOff, isLE) / maxVal
-            } else {
-              r_ch[i] = dv.getUint16(byteOff, isLE) / maxVal
-              g_ch[i] = dv.getUint16(byteOff + bytesPerSample, isLE) / maxVal
-              b_ch[i] = dv.getUint16(byteOff + 2 * bytesPerSample, isLE) / maxVal
-            }
-          }
-        }
-
-        setRawChannelR(r_ch); setRawChannelG(g_ch); setRawChannelB(b_ch)
-        setRawPixelW(w); setRawPixelH(h)
-        setIsColorImage(spp > 1)
-
-        // Build display canvas with auto-levels (0.5%–99.5% percentile stretch)
-        // so chemiluminescence images (16-bit, very dark in 8-bit) are always visible
-        const pixCount = w * h
-        const sorted = Float32Array.from(r_ch).sort()
-        const loPerc = sorted[Math.max(0, Math.floor(pixCount * 0.005))]
-        const hiPerc = sorted[Math.min(pixCount - 1, Math.floor(pixCount * 0.995))]
-        const displayRange = hiPerc - loPerc || 1e-6
-        const scale = 255 / displayRange
-        const offCanvas = document.createElement('canvas')
-        offCanvas.width = w; offCanvas.height = h
-        const ctx2d = offCanvas.getContext('2d')!
-        const imageData = ctx2d.createImageData(w, h)
-        for (let i = 0; i < pixCount; i++) {
-          const vR = Math.max(0, Math.min(255, (r_ch[i] - loPerc) * scale)) | 0
-          const base = i * 4
-          imageData.data[base] = vR
-          imageData.data[base + 1] = spp > 1 ? (Math.max(0, Math.min(255, (g_ch[i] - loPerc) * scale)) | 0) : vR
-          imageData.data[base + 2] = spp > 1 ? (Math.max(0, Math.min(255, (b_ch[i] - loPerc) * scale)) | 0) : vR
-          imageData.data[base + 3] = 255
-        }
-        ctx2d.putImageData(imageData, 0, 0)
-        const url = offCanvas.toDataURL()
-        loadedImgRef.current = offCanvas
-        // Auto-detect polarity: chemi images have near-zero median (bright bands on dark bg).
-        // Film scan TIFFs have high median (dark bands on light bg).
-        const medianRaw = sorted[Math.floor(pixCount * 0.5)]
-        const isFilmScan = medianRaw > 0.5
-        setInvertSignal(isFilmScan)
-        setInvertDisplay(!isFilmScan)  // Chemi images: auto-invert display so bands appear dark on white
-        setImgW(w); setImgH(h)
-        setImgSrc(url); setRoi(null); setStrips([]); setStep(1)
-        return
-      } catch (err) {
-        console.error('[WB] TIFF error:', err)
-        setUploadError(`TIFF error: ${err instanceof Error ? err.message : String(err)}`)
-        return
-      }
+    try {
+      const images = await buildStackImages(file)
+      freshLoad(images)
+    } catch (err) {
+      console.error('[WB] load error:', err)
+      setUploadError(err instanceof Error ? err.message : String(err))
     }
-
-    // Non-TIFF: load via browser, extract 8-bit pixels from canvas
-    setBitDepth(8)
-    const url = URL.createObjectURL(file)
-    const img = new Image()
-    img.onload = () => {
-      const w = img.naturalWidth, h = img.naturalHeight
-      loadedImgRef.current = img
-      setImgW(w); setImgH(h)
-      const offCanvas = document.createElement('canvas')
-      offCanvas.width = w; offCanvas.height = h
-      const ctx = offCanvas.getContext('2d')!
-      ctx.drawImage(img, 0, 0)
-      const data = ctx.getImageData(0, 0, w, h).data
-      const r_ch = new Float32Array(w * h)
-      const g_ch = new Float32Array(w * h)
-      const b_ch = new Float32Array(w * h)
-      for (let i = 0; i < w * h; i++) {
-        r_ch[i] = data[i * 4] / 255
-        g_ch[i] = data[i * 4 + 1] / 255
-        b_ch[i] = data[i * 4 + 2] / 255
-      }
-      setRawChannelR(r_ch); setRawChannelG(g_ch); setRawChannelB(b_ch)
-      setRawPixelW(w); setRawPixelH(h)
-      setIsColorImage(true)
-      // Auto-detect polarity from median pixel brightness.
-      const r_sorted = Float32Array.from(r_ch).sort()
-      const isFilmScan = r_sorted[Math.floor(w * h * 0.5)] > 0.5
-      setInvertSignal(isFilmScan)
-      setInvertDisplay(!isFilmScan)  // Chemi images: auto-invert display so bands appear dark on white
-      setImgSrc(url); setRoi(null); setStrips([]); setStep(1)
-    }
-    img.onerror = () => setUploadError('Could not load image — is it a valid PNG/JPG?')
-    img.src = url
   }
 
   // Keep processFileRef current so the native drag-and-drop useEffect (above) never has a stale closure
   processFileRef.current = processFile
 
-  const handleUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0]
-    if (file) processFile(file)
+  // Upload handler — supports selecting multiple files at once (loaded as a stack).
+  const handleUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    // Convert FileList to Array BEFORE clearing the input — clearing the input
+    // mutates the live FileList object in place, so files would become empty otherwise.
+    const fileArr = Array.from(e.target.files ?? [])
+    e.target.value = ''
+    if (!fileArr.length) return
+    setUploadError(null)
+    try {
+      const allImages: StackImage[] = []
+      for (const file of fileArr) {
+        allImages.push(...(await buildStackImages(file)))
+      }
+      if (!allImages.length) return
+      // Validate: all images in a multi-file load must have the same dimensions
+      if (allImages.length > 1) {
+        const refW = allImages[0].rawPixelW, refH = allImages[0].rawPixelH
+        const mismatch = allImages.find(si => si.rawPixelW !== refW || si.rawPixelH !== refH)
+        if (mismatch) {
+          setUploadError(
+            `Stack error: all images must have the same dimensions. ` +
+            `"${allImages[0].fileName}" is ${refW}×${refH} px but ` +
+            `"${mismatch.fileName}" is ${mismatch.rawPixelW}×${mismatch.rawPixelH} px. ` +
+            `These do not look like images of the same blot.`
+          )
+          return
+        }
+      }
+      freshLoad(allImages)
+    } catch (err) {
+      console.error('[WB] load error:', err)
+      setUploadError(err instanceof Error ? err.message : String(err))
+    }
   }
+
+  // "Add to stack" handler — appends more images without resetting analysis state.
+  const handleAddToStack = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const fileArr = Array.from(e.target.files ?? [])
+    e.target.value = ''
+    if (!fileArr.length) return
+    setUploadError(null)
+    try {
+      const newImages: StackImage[] = []
+      for (const file of fileArr) {
+        newImages.push(...(await buildStackImages(file)))
+      }
+      if (!newImages.length) return
+      // Validate dimensions against the existing stack
+      const existing = stackImagesRef.current
+      if (existing.length > 0) {
+        const refW = existing[0].rawPixelW, refH = existing[0].rawPixelH
+        const mismatch = newImages.find(si => si.rawPixelW !== refW || si.rawPixelH !== refH)
+        if (mismatch) {
+          setUploadError(
+            `Cannot add to stack: dimensions must match the existing images (${refW}×${refH} px). ` +
+            `"${mismatch.fileName}" is ${mismatch.rawPixelW}×${mismatch.rawPixelH} px.`
+          )
+          return
+        }
+      }
+      const newStartIdx = existing.length
+      setStackImages(prev => [...prev, ...newImages])
+      setCurrentStackIdx(newStartIdx)
+    } catch (err) {
+      setUploadError(err instanceof Error ? err.message : String(err))
+    }
+  }
+
+  // When the user browses to a different image in the stack, swap all per-image state vars.
+  // Uses stackImagesRef (ref) so this effect only needs currentStackIdx as a dep.
+  useEffect(() => {
+    const si = stackImagesRef.current[currentStackIdx]
+    if (!si) return
+    skipDetectionRef.current = true
+    loadedImgRef.current = si.loadedImg
+    setImgSrc(si.imgSrc)
+    setImgFileName(si.fileName)
+    setImgW(si.rawPixelW); setImgH(si.rawPixelH)
+    setRawChannelR(si.rawChannelR); setRawChannelG(si.rawChannelG); setRawChannelB(si.rawChannelB)
+    setRawPixelW(si.rawPixelW); setRawPixelH(si.rawPixelH)
+    setBitDepth(si.bitDepth); setIsColorImage(si.isColorImage)
+    setTimeout(() => { skipDetectionRef.current = false }, 50)
+  }, [currentStackIdx]) // eslint-disable-line
 
   const toCanvas = useCallback((ix: number, iy: number) => ({
     cx: ix / imgW * canvasDisplayW,
@@ -927,6 +1043,9 @@ export default function App() {
     if (step === 3 && strips.length > 0) runDetection()
   }, [lanes.length]) // eslint-disable-line react-hooks/exhaustive-deps
 
+  // Reset strip selection when strips change (e.g. new antibody list entered)
+  useEffect(() => { setStripSelection(new Map()) }, [strips])
+
   useEffect(() => {
     if (!useBgSubtract || !roi || strips.length === 0) return
     setStrips(prev => prev.map(strip => {
@@ -937,20 +1056,18 @@ export default function App() {
 
   const allApproved = strips.length > 0 && strips.every(s => s.approved)
 
-  // ── Draw canvas ────────────────────────────────────────────────────────────
-
-  const drawCanvas = useCallback(() => {
-    const canvas = canvasRef.current
+  // ── Pre-render adjusted image (cache) ──────────────────────────────────────
+  // Rebuild only when image content or display adjustments change — NOT on every drag.
+  // drawCanvas reads from this cache, keeping the hot drag path free of pixel loops.
+  useEffect(() => {
     const img = loadedImgRef.current
-    if (!canvas || !img || !imgSrc) return
-    canvas.width = canvasDisplayW; canvas.height = canvasDisplayH
-    const ctx = canvas.getContext('2d')!
-
+    if (!img || !imgSrc || canvasDisplayW <= 0 || canvasDisplayH <= 0) {
+      adjustedImgRef.current = null; return
+    }
+    const off = document.createElement('canvas')
+    off.width = canvasDisplayW; off.height = canvasDisplayH
+    const ctx = off.getContext('2d')!
     ctx.drawImage(img, 0, 0, canvasDisplayW, canvasDisplayH)
-
-    // Apply display adjustments (invert/brightness/contrast) to image pixels only,
-    // BEFORE drawing overlays. This way strip colors are never affected by filters.
-    // ctx.filter is unreliable in this env; pixel manipulation is always correct.
     const effectiveB = viewOriginal ? 100 : brightness
     const effectiveC = viewOriginal ? 100 : contrast
     if (invertDisplay || effectiveB !== 100 || effectiveC !== 100) {
@@ -971,16 +1088,34 @@ export default function App() {
       }
       ctx.putImageData(imageData, 0, 0)
     }
+    adjustedImgRef.current = off
+    setAdjustedImgVersion(v => v + 1)
+  }, [imgSrc, canvasDisplayW, canvasDisplayH, brightness, contrast, invertDisplay, viewOriginal])
+
+  // ── Draw canvas ────────────────────────────────────────────────────────────
+
+  const drawCanvas = useCallback(() => {
+    const canvas = canvasRef.current
+    const img = loadedImgRef.current
+    if (!canvas || !img || !imgSrc) return
+    canvas.width = canvasDisplayW; canvas.height = canvasDisplayH
+    const ctx = canvas.getContext('2d')!
+
+    // Blit pre-rendered adjusted image (brightness/contrast/invert pre-applied).
+    // Falls back to raw img if cache isn't ready yet.
+    ctx.drawImage(adjustedImgRef.current ?? img, 0, 0, canvasDisplayW, canvasDisplayH)
 
     // Saturation / clipping overlay
-    if (showSaturation && rawChannelR && rawChannelG && rawChannelB && rawPixelW > 0) {
+    const _satR = rawChannelRRef.current, _satG = rawChannelGRef.current, _satB = rawChannelBRef.current
+    const _satPW = rawPixelWRef.current, _satPH = rawPixelHRef.current
+    if (showSaturation && _satR && _satG && _satB && _satPW > 0) {
       const satCanvas = document.createElement('canvas')
-      satCanvas.width = rawPixelW; satCanvas.height = rawPixelH
+      satCanvas.width = _satPW; satCanvas.height = _satPH
       const satCtx = satCanvas.getContext('2d')!
-      const satData = satCtx.createImageData(rawPixelW, rawPixelH)
-      const n = rawPixelW * rawPixelH
+      const satData = satCtx.createImageData(_satPW, _satPH)
+      const n = _satPW * _satPH
       for (let i = 0; i < n; i++) {
-        const r = rawChannelR[i], g = rawChannelG[i], b = rawChannelB[i]
+        const r = _satR[i], g = _satG[i], b = _satB[i]
         const base = i * 4
         if (r >= 1.0 || g >= 1.0 || b >= 1.0) {
           satData.data[base] = 255; satData.data[base + 1] = 0; satData.data[base + 2] = 0; satData.data[base + 3] = 210
@@ -1125,7 +1260,7 @@ export default function App() {
         ctx.restore()
       })
     }
-  }, [imgSrc, canvasDisplayW, canvasDisplayH, roi, strips, drag, step, lanes, activeStripId, selectedBand, selectedBgStrip, toCanvas, brightness, contrast, invertDisplay, viewOriginal, showSaturation, rawChannelR, rawChannelG, rawChannelB, rawPixelW, rawPixelH])
+  }, [imgSrc, canvasDisplayW, canvasDisplayH, roi, strips, drag, step, lanes, activeStripId, selectedBand, selectedBgStrip, toCanvas, showSaturation, adjustedImgVersion])
 
   useEffect(() => { drawCanvas() }, [drawCanvas])
 
@@ -1562,6 +1697,82 @@ export default function App() {
     return result
   }, [strips, lanes, roi, rawPixels, rawPixelW, rawPixelH, allApproved, useBgSubtract, invertSignal, channelMode])
 
+  // Per-image quantitation for all stack images. Computed once when all strips are approved.
+  const stackQuantResults = useMemo((): Map<string, Map<string, QuantResult>> | null => {
+    if (!allApproved || stackImages.length <= 1 || !roi || !strips.length || !lanes.length) return null
+    const activeLanesWithIdx = lanes
+      .map((l, i) => ({ ...l, idx: i }))
+      .filter(l => l.active)
+      .sort((a, b) => {
+        if (a.order === null && b.order === null) return 0
+        if (a.order === null) return 1
+        if (b.order === null) return -1
+        return a.order - b.order
+      })
+    if (!activeLanesWithIdx.length) return null
+
+    const outerResult = new Map<string, Map<string, QuantResult>>()
+
+    for (const si of stackImages) {
+      // Compute rawPixels for this image
+      const rR = si.rawChannelR, rG = si.rawChannelG, rB = si.rawChannelB
+      const n = rR.length
+      let rawPix: Float32Array
+      if (channelMode === 'r') { rawPix = rR }
+      else if (channelMode === 'g') { rawPix = rG }
+      else if (channelMode === 'b') { rawPix = rB }
+      else {
+        rawPix = new Float32Array(n)
+        if (channelMode === 'lum') {
+          for (let i = 0; i < n; i++) rawPix[i] = 0.299 * rR[i] + 0.587 * rG[i] + 0.114 * rB[i]
+        } else {
+          for (let i = 0; i < n; i++) rawPix[i] = (rR[i] + rG[i] + rB[i]) / 3
+        }
+      }
+      const pw = si.rawPixelW, ph = si.rawPixelH
+
+      // Two-pass quant (same logic as quantResults above)
+      const stripData = new Map<string, { bgTotal: number; rawTotals: number[]; bgSub: number[] }>()
+      for (const strip of strips) {
+        const bgTotal = (useBgSubtract && strip.bgBox)
+          ? rotatedBoxTotal(rawPix, pw, ph, strip.bgBox.cx, strip.bgBox.cy, strip.boxW, strip.boxH, 0, invertSignal)
+          : 0
+        const rawTotals = activeLanesWithIdx.map(({ idx }) => {
+          const info = getBandInfo(strip, idx, roi)
+          return rotatedBoxTotal(rawPix, pw, ph, info.cx, info.cy, info.w, info.h, info.rotation, invertSignal)
+        })
+        const bgSub = bgTotal > 0 ? rawTotals.map(t => Math.max(0, t - bgTotal)) : rawTotals
+        stripData.set(strip.id, { bgTotal, rawTotals, bgSub })
+      }
+
+      const lcStrip = strips.find(s => s.isLoadingCtrl)
+      const lcBgSub = lcStrip ? (stripData.get(lcStrip.id)?.bgSub ?? null) : null
+      const ctrlByGroup = new Map<number, number>()
+      const ctrlGroupOfLane = new Map<number, number>()
+      let ctrlGroupNum = 0
+      activeLanesWithIdx.forEach((l, i) => {
+        if (l.isNormRef) { ctrlGroupNum++; ctrlByGroup.set(ctrlGroupNum, i); ctrlGroupOfLane.set(i, ctrlGroupNum) }
+      })
+      const hasCtrl = ctrlByGroup.size > 0
+      const imgResult = new Map<string, QuantResult>()
+      for (const strip of strips) {
+        const { bgTotal, rawTotals, bgSub } = stripData.get(strip.id)!
+        const adjustedBgSub = (lcBgSub && !strip.isLoadingCtrl)
+          ? bgSub.map((v, i) => lcBgSub[i] > 0 ? v / lcBgSub[i] : v) : bgSub
+        const normalized = !hasCtrl ? adjustedBgSub : adjustedBgSub.map((v, i) => {
+          const lane = activeLanesWithIdx[i]
+          const group = lane.isNormRef ? (ctrlGroupOfLane.get(i) ?? 1) : (lane.normGroup ?? 1)
+          const refIdx = ctrlByGroup.get(group) ?? ctrlByGroup.get(1)!
+          const refVal = adjustedBgSub[refIdx]
+          return refVal > 0 ? v / refVal : v
+        })
+        imgResult.set(strip.id, { rawTotals, bgTotal, bgSubValues: bgSub, signals: normalized })
+      }
+      outerResult.set(si.id, imgResult)
+    }
+    return outerResult
+  }, [allApproved, stackImages, strips, lanes, roi, channelMode, useBgSubtract, invertSignal])
+
   const activeLanes = lanes
     .filter(l => l.active)
     .sort((a, b) => {
@@ -1674,6 +1885,10 @@ export default function App() {
           setDetecting(false)
           setActiveStripId(null)
           setUploadError(null)
+          // Stack not saved in .wba — restore single-image mode
+          setStackImages([])
+          setCurrentStackIdx(0)
+          setStripSelection(new Map())
           // Clear suppression flag after effects have run
           setTimeout(() => { skipDetectionRef.current = false }, 50)
         }
@@ -1768,7 +1983,7 @@ export default function App() {
 
             <p style={{ fontWeight: 600, color: '#7dd3fc', marginBottom: 4 }}>Tips</p>
             <ul style={{ marginTop: 0, paddingLeft: 20 }}>
-              <li>The app auto-detects image polarity on upload. If quantitation looks wrong, check the <b>Invert Signal</b> setting in Image Adjustments — it should be on for dark bands on a light background (film scans), and off for bright bands on a dark background (chemiluminescence).</li>
+              <li>The app auto-detects image polarity on upload. If quantitation looks wrong, check the <b>Invert Signal</b> setting in Image Adjustments &amp; Analysis — it should be on for dark bands on a light background (film scans), and off for bright bands on a dark background (chemiluminescence).</li>
               <li>Concentration/time units set on the first lane propagate to all lanes automatically.</li>
               <li>When you have two independent experiments side by side, designate a control lane for each series and use <b>Separate ctrl groups</b> in the plot options.</li>
             </ul>
@@ -1831,19 +2046,44 @@ export default function App() {
         {/* Sidebar */}
         <div style={{ width: 265, flexShrink: 0, borderRight: '1px solid #1e293b', padding: 14, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 12 }}>
 
+          {/* Persistent stack indicator — visible across all steps */}
+          {stackImages.length > 1 && (
+            <div style={{ padding: '8px 10px', background: '#0c2240', border: '1px solid #0ea5e9', borderRadius: 6 }}>
+              <div style={{ fontSize: 12, fontWeight: 700, color: '#38bdf8' }}>
+                Stack: {stackImages.length} images loaded
+              </div>
+              <div style={{ fontSize: 10, color: '#7dd3fc', marginTop: 2 }}>
+                {imgW}×{imgH} px · use ‹ › above the image to browse
+              </div>
+            </div>
+          )}
+
           {step === 1 && (
             <SideSection title="Upload Image">
               <label style={{ display: 'block', cursor: 'pointer', padding: 10, border: '2px dashed #475569', borderRadius: 8, textAlign: 'center', color: '#94a3b8', fontSize: 13 }}>
-                Click or drag &amp; drop (PNG / JPG / TIFF)
-                <input type="file" accept=".tif,.tiff,.png,.jpg,.jpeg,image/*" style={{ display: 'none' }} onChange={handleUpload} />
+                Click or drag · PNG / JPG / TIFF
+                <div style={{ fontSize: 10, color: '#64748b', marginTop: 3 }}>Select multiple files at once to load as a stack</div>
+                <input type="file" multiple accept=".tif,.tiff,.png,.jpg,.jpeg,image/*" style={{ display: 'none' }} onChange={handleUpload} />
               </label>
               {uploadError && <div style={{ fontSize: 11, color: '#f87171', marginTop: 5, wordBreak: 'break-word' }}>{uploadError}</div>}
               {imgSrc && <div style={{ fontSize: 11, color: '#22d3ee', marginTop: 5 }}>{imgW}×{imgH} px</div>}
+              {/* Add more images to an existing stack */}
+              {imgSrc && (
+                <div style={{ marginTop: 8 }}>
+                  <label style={{ display: 'block', cursor: 'pointer' }}>
+                    <div style={{ ...btnSmall, width: '100%', textAlign: 'center', fontSize: 11 }}>+ Add image(s) to stack</div>
+                    <input type="file" multiple accept=".tif,.tiff,.png,.jpg,.jpeg,image/*" style={{ display: 'none' }} onChange={handleAddToStack} />
+                  </label>
+                  <div style={{ fontSize: 10, color: '#475569', marginTop: 3, lineHeight: 1.4 }}>
+                    Adds to the current image without resetting ROI or strips.
+                  </div>
+                </div>
+              )}
             </SideSection>
           )}
 
           {imgSrc && (
-            <SideSection title={<>Image Adjustments <span style={{ fontSize: 10, fontWeight: 400, color: '#64748b', textTransform: 'none', letterSpacing: 0 }}>(optional)</span></>} collapsible defaultCollapsed>
+            <SideSection title={<>Image Adjustments &amp; Analysis <span style={{ fontSize: 10, fontWeight: 400, color: '#64748b', textTransform: 'none', letterSpacing: 0 }}>(optional)</span></>} collapsible defaultCollapsed>
               {/* ── Quantitation settings ── */}
               <div style={{ fontSize: 11, color: '#475569', fontWeight: 600, marginBottom: 6, textTransform: 'uppercase', letterSpacing: '0.05em' }}>Signal &amp; quantitation</div>
               <div style={{ fontSize: 11, marginBottom: 10, padding: '6px 8px', borderRadius: 5, background: '#0f172a', color: invertSignal ? '#86efac' : '#fbbf24', lineHeight: 1.5 }}>
@@ -1878,40 +2118,46 @@ export default function App() {
               {/* ── Display-only adjustments ── */}
               <div style={{ borderTop: '1px solid #1e293b', paddingTop: 10 }}>
                 <div style={{ fontSize: 11, color: '#475569', fontWeight: 600, marginBottom: 6, textTransform: 'uppercase', letterSpacing: '0.05em' }}>Display only</div>
-                <div style={{ fontSize: 11, color: '#64748b', marginBottom: 8 }}>
-                  {bitDepth}-bit · does not affect quantitation
-                </div>
-                <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, cursor: 'pointer', marginBottom: 10 }}>
-                  <input type="checkbox" checked={invertDisplay} onChange={e => setInvertDisplay(e.target.checked)} />
-                  <span>Invert display</span>
-                </label>
-                <Slider label="Brightness" value={brightness} min={20} max={300} onChange={setBrightness} />
-                <Slider label="Contrast" value={contrast} min={20} max={300} onChange={setContrast} />
-                <div style={{ display: 'flex', gap: 4, marginTop: 6 }}>
-                  <button
-                    onClick={() => setViewOriginal(v => !v)}
-                    style={{ ...btnSmall, flex: 1, background: viewOriginal ? '#0ea5e9' : undefined, color: viewOriginal ? '#fff' : undefined }}>
-                    {viewOriginal ? 'A/B: off' : 'A/B compare'}
-                  </button>
-                  <button onClick={() => { setBrightness(100); setContrast(100); setViewOriginal(false) }}
-                    style={{ ...btnSmall, flex: 1 }}>Reset</button>
-                </div>
-                <div style={{ fontSize: 10, color: '#475569', marginTop: 4 }}>
-                  A/B compares your brightness/contrast edits — invert stays on.
-                  Reset returns to original brightness &amp; contrast.
-                </div>
-                <div style={{ borderTop: '1px solid #1e293b', marginTop: 10, paddingTop: 10 }}>
-                  <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, cursor: 'pointer' }}>
-                    <input type="checkbox" checked={showSaturation} onChange={e => setShowSaturation(e.target.checked)} />
-                    <span>Highlight saturated / clipped pixels</span>
+                {stackImages.length > 1 ? (
+                  <div style={{ fontSize: 11, color: '#64748b', fontStyle: 'italic' }}>
+                    Image adjustments not available for stacks.
+                  </div>
+                ) : (<>
+                  <div style={{ fontSize: 11, color: '#64748b', marginBottom: 8 }}>
+                    {bitDepth}-bit · does not affect quantitation
+                  </div>
+                  <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, cursor: 'pointer', marginBottom: 10 }}>
+                    <input type="checkbox" checked={invertDisplay} onChange={e => setInvertDisplay(e.target.checked)} />
+                    <span>Invert display</span>
                   </label>
-                  {showSaturation && (
-                    <div style={{ fontSize: 10, color: '#94a3b8', marginTop: 5, lineHeight: 1.5, paddingLeft: 20 }}>
-                      <span style={{ color: '#f87171', fontWeight: 600 }}>■ Red</span> = saturated (max value — signal unreliable)<br />
-                      <span style={{ color: '#60a5fa', fontWeight: 600 }}>■ Blue</span> = clipped (zero value)
-                    </div>
-                  )}
-                </div>
+                  <Slider label="Brightness" value={brightness} min={20} max={300} onChange={setBrightness} />
+                  <Slider label="Contrast" value={contrast} min={20} max={300} onChange={setContrast} />
+                  <div style={{ display: 'flex', gap: 4, marginTop: 6 }}>
+                    <button
+                      onClick={() => setViewOriginal(v => !v)}
+                      style={{ ...btnSmall, flex: 1, background: viewOriginal ? '#0ea5e9' : undefined, color: viewOriginal ? '#fff' : undefined }}>
+                      {viewOriginal ? 'A/B: off' : 'A/B compare'}
+                    </button>
+                    <button onClick={() => { setBrightness(100); setContrast(100); setViewOriginal(false) }}
+                      style={{ ...btnSmall, flex: 1 }}>Reset</button>
+                  </div>
+                  <div style={{ fontSize: 10, color: '#475569', marginTop: 4 }}>
+                    A/B compares your brightness/contrast edits — invert stays on.
+                    Reset returns to original brightness &amp; contrast.
+                  </div>
+                  <div style={{ borderTop: '1px solid #1e293b', marginTop: 10, paddingTop: 10 }}>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, cursor: 'pointer' }}>
+                      <input type="checkbox" checked={showSaturation} onChange={e => setShowSaturation(e.target.checked)} />
+                      <span>Highlight saturated / clipped pixels</span>
+                    </label>
+                    {showSaturation && (
+                      <div style={{ fontSize: 10, color: '#94a3b8', marginTop: 5, lineHeight: 1.5, paddingLeft: 20 }}>
+                        <span style={{ color: '#f87171', fontWeight: 600 }}>■ Red</span> = saturated (max value — signal unreliable)<br />
+                        <span style={{ color: '#60a5fa', fontWeight: 600 }}>■ Blue</span> = clipped (zero value)
+                      </div>
+                    )}
+                  </div>
+                </>)}
               </div>
             </SideSection>
           )}
@@ -1919,7 +2165,7 @@ export default function App() {
           {imgSrc && step === 1 && (
             <SideSection title="Draw ROI">
               <p style={{ fontSize: 12, color: '#94a3b8', lineHeight: 1.6, marginBottom: 6 }}>
-                Drag on the image to box the blot region. Arrow keys nudge it.
+                Draw a rectangle that encloses all the bands you want to analyze — top to bottom across all antibody strips, and left to right across all lanes. You will divide this region into individual strips (one per antibody) in the next step. Once placed, drag the handles at the midpoint of each edge to resize the ROI, or use the arrow keys to nudge it. If your original image is large, you can crop it to the ROI to make the canvas easier to work with.
               </p>
               {roi ? (<>
                 <div style={{ fontSize: 11, color: '#22d3ee', marginBottom: 8 }}>ROI: {Math.round(roi.w)} × {Math.round(roi.h)} px</div>
@@ -2033,21 +2279,32 @@ export default function App() {
                       </button>
                       <button onClick={() => removeLane(lane.id)} style={{ ...btnSmall, background: '#7f1d1d', color: '#fca5a5', flexShrink: 0, padding: '3px 6px' }}>×</button>
                     </div>
-                    <div style={{ display: 'flex', gap: 4, paddingLeft: 20, alignItems: 'center' }}>
-                      <input type="number" value={lane.concentration ?? ''}
+                    <div style={{ display: 'flex', gap: 4, paddingLeft: 20, alignItems: 'center', flexWrap: 'wrap' }}>
+                      <input type="number" value={lane.unit === 'none' ? '' : (lane.concentration ?? '')}
                         onChange={e => updateLane(lane.id, { concentration: e.target.value ? Number(e.target.value) : null })}
-                        placeholder={lane.unit === 'min' || lane.unit === 'hr' ? 'time' : 'conc'} style={{ ...inputStyle, width: 72 }} />
-                      <select value={lane.unit} onChange={e => {
-                        const newUnit = e.target.value as ConcentrationUnit
-                        if (li === 0) {
-                          // First-ordered lane unit change propagates to all lanes
-                          setLanes(prev => prev.map(l => ({ ...l, unit: newUnit })))
-                        } else {
-                          updateLane(lane.id, { unit: newUnit })
-                        }
-                      }} style={{ ...inputStyle, width: 72, padding: '4px 2px' }}>
-                        {UNIT_OPTIONS.map(u => <option key={u}>{u}</option>)}
-                      </select>
+                        disabled={lane.unit === 'none'}
+                        placeholder={lane.unit === 'none' ? 'none' : TIME_UNITS.has(lane.unit) ? 'time' : CONC_UNITS.has(lane.unit) ? 'conc' : 'value'}
+                        style={{ ...inputStyle, width: 72, opacity: lane.unit === 'none' ? 0.35 : 1 }} />
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+                        <select value={lane.unit} onChange={e => {
+                          const newUnit = e.target.value as ConcentrationUnit
+                          const patch: Partial<Lane> = { unit: newUnit }
+                          if (newUnit === 'none') patch.concentration = null
+                          if (li === 0) {
+                            setLanes(prev => prev.map(l => ({ ...l, unit: newUnit, ...(newUnit === 'none' ? { concentration: null } : {}) })))
+                          } else {
+                            updateLane(lane.id, patch)
+                          }
+                        }} style={{ ...inputStyle, width: 72, padding: '4px 2px' }}>
+                          {UNIT_OPTIONS.map(u => <option key={u} value={u}>{u === 'unit' ? 'unit' : u === 'none' ? 'None' : u}</option>)}
+                        </select>
+                        {lane.unit === 'custom' && (
+                          <input value={lane.customUnit}
+                            onChange={e => updateLane(lane.id, { customUnit: e.target.value })}
+                            placeholder="unit name"
+                            style={{ ...inputStyle, width: 72 }} />
+                        )}
+                      </div>
                       {ctrlLanes.length > 1 && !lane.isNormRef && (
                         <button
                           onClick={() => updateLane(lane.id, { normGroup: (lane.normGroup % ctrlLanes.length) + 1 })}
@@ -2080,6 +2337,46 @@ export default function App() {
                 </div>
               )}
             </SideSection>
+
+            {stackImages.length > 1 && strips.length > 0 && (
+              <SideSection title="Stack Selection" collapsible>
+                {/* Counter */}
+                <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 10, color: stripSelection.size === strips.length ? '#4ade80' : '#f97316' }}>
+                  {stripSelection.size} / {strips.length} strips assigned
+                </div>
+                {/* Per-strip dropdown */}
+                {strips.map(s => (
+                  <div key={s.id} style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 6 }}>
+                    <div style={{ width: 8, height: 8, borderRadius: 2, background: s.color, flexShrink: 0 }} />
+                    <span style={{ fontSize: 11, flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{s.name}</span>
+                    <select
+                      value={stripSelection.get(s.id) ?? ''}
+                      onChange={e => {
+                        const val = e.target.value
+                        setStripSelection(prev => {
+                          const next = new Map(prev)
+                          if (val) next.set(s.id, val); else next.delete(s.id)
+                          return next
+                        })
+                      }}
+                      style={{ ...inputStyle, fontSize: 10, padding: '2px 4px', width: 110, flexShrink: 0 }}>
+                      <option value="">— none —</option>
+                      {stackImages.map((si, idx) => (
+                        <option key={si.id} value={si.id}>Img {idx + 1}: {si.fileName.length > 14 ? si.fileName.slice(0, 12) + '…' : si.fileName}</option>
+                      ))}
+                    </select>
+                  </div>
+                ))}
+                {/* Add more images */}
+                <div style={{ borderTop: '1px solid #1e293b', marginTop: 8, paddingTop: 8 }}>
+                  <label style={{ display: 'block', cursor: 'pointer' }}>
+                    <div style={{ ...btnSmall, width: '100%', textAlign: 'center', fontSize: 11 }}>+ Add image(s) to stack</div>
+                    <input type="file" multiple accept=".tif,.tiff,.png,.jpg,.jpeg,image/*" style={{ display: 'none' }} onChange={handleAddToStack} />
+                  </label>
+                  {uploadError && <div style={{ fontSize: 10, color: '#f87171', marginTop: 4, wordBreak: 'break-word' }}>{uploadError}</div>}
+                </div>
+              </SideSection>
+            )}
 
             <SideSection title="Band Detection & Approval" collapsible>
               <button onClick={runDetection} disabled={detecting}
@@ -2177,6 +2474,36 @@ export default function App() {
 
         {/* Canvas + Spreadsheet */}
         <div ref={containerRef} style={{ flex: 1, overflowY: 'auto', padding: 16, minWidth: 0 }}>
+          {/* Image stack navigation bar */}
+          {stackImages.length > 1 && (
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8, padding: '6px 10px', background: '#0c2240', border: '1px solid #0ea5e9', borderRadius: 6, fontSize: 12 }}>
+              <button
+                onClick={() => setCurrentStackIdx(i => Math.max(0, i - 1))}
+                disabled={currentStackIdx === 0}
+                style={{ ...btnSmall, padding: '2px 8px', fontSize: 14, lineHeight: 1, opacity: currentStackIdx === 0 ? 0.3 : 1 }}>
+                ‹
+              </button>
+              <span style={{ color: '#e2e8f0', fontWeight: 600 }}>Image {currentStackIdx + 1} of {stackImages.length}</span>
+              <span style={{ color: '#64748b', fontSize: 11, flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                {stackImages[currentStackIdx]?.fileName}
+              </span>
+              {(() => {
+                const selImgId = stackImages[currentStackIdx]?.id
+                const assignedStrips = strips.filter(s => stripSelection.get(s.id) === selImgId)
+                return assignedStrips.length > 0 ? (
+                  <span style={{ fontSize: 10, color: '#4ade80', flexShrink: 0 }}>
+                    {assignedStrips.map(s => s.name).join(', ')}
+                  </span>
+                ) : null
+              })()}
+              <button
+                onClick={() => setCurrentStackIdx(i => Math.min(stackImages.length - 1, i + 1))}
+                disabled={currentStackIdx === stackImages.length - 1}
+                style={{ ...btnSmall, padding: '2px 8px', fontSize: 14, lineHeight: 1, opacity: currentStackIdx === stackImages.length - 1 ? 0.3 : 1 }}>
+                ›
+              </button>
+            </div>
+          )}
           {imgSrc ? (
             <canvas ref={canvasRef} width={canvasDisplayW} height={canvasDisplayH}
               style={{ display: 'block', maxWidth: '100%', border: '1px solid #334155', borderRadius: 6, cursor: canvasCursor }}
@@ -2189,6 +2516,49 @@ export default function App() {
           {allApproved && strips.length > 0 && activeLanes.length > 0 && (<>
             <DataTable strips={strips} activeLanes={activeLanes} quantResults={quantResults} imgFileName={imgFileName} />
             <SimpleTable strips={strips} activeLanes={activeLanes} quantResults={quantResults} imgFileName={imgFileName} />
+            {stackQuantResults !== null && stripSelection.size > 0 && (() => {
+              const baseFileName = stackImages[0]?.fileName ?? imgFileName
+              return (
+                <div style={{ marginTop: 16, padding: '10px 14px', background: '#1e293b', borderRadius: 8, border: '1px solid #334155' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8 }}>
+                    <span style={{ fontSize: 12, fontWeight: 600, color: '#7dd3fc' }}>
+                      Curated Stack Export — {stripSelection.size} strip{stripSelection.size !== 1 ? 's' : ''} selected
+                    </span>
+                    <ExportCSV
+                      defaultFilename={`${baseFileName}_curated_stack`}
+                      buildRows={() => {
+                        const laneHeaders = activeLanes.map(l => l.label || '?')
+                        const rows: string[][] = [['Source Image', 'Antibody', 'Metric', 'Background', ...laneHeaders]]
+                        for (const strip of strips) {
+                          const imgId = stripSelection.get(strip.id)
+                          if (!imgId) continue
+                          const si = stackImages.find(s => s.id === imgId)
+                          const qr = stackQuantResults.get(imgId)?.get(strip.id)
+                          if (!si || !qr) continue
+                          const fmt = (n: number) => Number.isFinite(n) ? n.toFixed(4) : ''
+                          rows.push([si.fileName, strip.name, 'Raw Total', fmt(qr.bgTotal), ...qr.rawTotals.map(fmt)])
+                          rows.push([si.fileName, strip.name, 'BG Subtracted', fmt(qr.bgTotal), ...qr.bgSubValues.map(fmt)])
+                          rows.push([si.fileName, strip.name, 'Normalized', '', ...qr.signals.map(fmt)])
+                        }
+                        return rows
+                      }}
+                    />
+                  </div>
+                  <div style={{ fontSize: 10, color: '#64748b' }}>
+                    {strips.map(s => {
+                      const imgId = stripSelection.get(s.id)
+                      const si = stackImages.find(x => x.id === imgId)
+                      return (
+                        <span key={s.id} style={{ display: 'inline-flex', alignItems: 'center', gap: 3, marginRight: 10 }}>
+                          <span style={{ width: 7, height: 7, borderRadius: 1, background: s.color, display: 'inline-block' }} />
+                          {s.name}: {si ? `Img ${stackImages.indexOf(si) + 1}` : '—'}
+                        </span>
+                      )
+                    })}
+                  </div>
+                </div>
+              )
+            })()}
           </>)}
         </div>
 
