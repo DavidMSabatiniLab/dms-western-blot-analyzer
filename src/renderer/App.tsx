@@ -2047,6 +2047,13 @@ export default function App() {
             <p style={{ fontWeight: 600, color: '#7dd3fc', marginBottom: 4 }}>Supported image formats</p>
             <p style={{ marginTop: 0 }}>PNG, JPG, and TIFF (including 16-bit grayscale). For multi-channel color images, you can select which channel (R/G/B) or a grayscale composite to use for quantitation.</p>
 
+            <p style={{ fontWeight: 600, color: '#7dd3fc', marginBottom: 4, marginTop: 16 }}>Image stacks — multiple exposures of the same blot</p>
+            <p style={{ marginTop: 0 }}>When the same blot is imaged at multiple exposure times — short for bright bands, long for faint ones — you can load all images together as a <b>stack</b> and analyze them in a single session. To load a stack, drag and drop or select multiple files at once. Multi-page TIFFs are automatically split into one image per page. All images in a stack must have the same pixel dimensions.</p>
+            <p>Once a stack is loaded, an image browser bar appears above the canvas showing <b>Image N of M</b> with ‹/› buttons to navigate. The ROI, strip definitions, lane assignments, and band boxes are shared across all images — you set them up once on any image and they apply to the whole stack.</p>
+            <p>Images in a stack are displayed using a <b>shared brightness scale</b> so relative exposure differences are preserved — a 15-second exposure will look fainter than a 35-second exposure of the same blot.</p>
+            <p>In Step 3, a <b>Stack Selection</b> section appears. Use the dropdown next to each strip to choose which image to use for that strip's quantitation. This lets you assign the short exposure to strips with bright bands and the long exposure to strips with faint bands. Once at least one strip has been assigned and all strips are approved, an <b>Export Curated CSV</b> button appears. The exported file includes a <b>Source Image</b> column identifying which exposure each measurement came from.</p>
+            <p style={{ color: '#94a3b8', fontSize: 12 }}><b>Note:</b> Stack settings are not saved in .wba files. On reload, the stack is cleared and the analysis resumes in single-image mode using the image that was active when you saved.</p>
+
             <p style={{ fontWeight: 700, color: '#e2e8f0', marginBottom: 2, marginTop: 16 }}>Step 1 — Upload your image</p>
             <p style={{ marginTop: 0 }}>Drag and drop or click to upload your blot image. Use the brightness and contrast sliders to improve visibility. Toggle <b>Invert</b> to flip the image if your bands appear dark-on-light. These display adjustments do not affect quantitation. Use the <b>A/B</b> button to compare the adjusted view against the original.</p>
 
@@ -2078,8 +2085,9 @@ export default function App() {
             </ul>
             <p>Once you are satisfied with the band and background box placement for a strip, click <b>Approve</b> on that strip. Repeat for all strips. Quantitation tables and plots become available once all strips are approved.</p>
 
-            <p style={{ fontWeight: 700, color: '#e2e8f0', marginBottom: 2, marginTop: 20 }}>Step 5 — View plots</p>
+            <p style={{ fontWeight: 700, color: '#e2e8f0', marginBottom: 2, marginTop: 20 }}>Step 5 — View plots and export data</p>
             <p style={{ marginTop: 0 }}>Switch to the <b>Plot Preview</b> panel on the right. Choose between <b>Scatter</b> (normalized signal vs. concentration/time) and <b>Bar</b> (signal per lane). Options include connecting points with lines, dose-response curve fitting with EC50, overlapping multiple antibodies on a single plot, and separating multiple control groups into individual plots. Export individual plots as PNG using the <b>Export PNG</b> button below each plot.</p>
+            <p>Below the plots, use <b>Export CSV</b> to download quantitation data for all strips. If you are working with an image stack and have assigned source images to strips via the Stack Selection panel, an additional <b>Export Curated CSV</b> button appears — this exports only the strip-image pairings you selected, with a Source Image column identifying the exposure used for each strip.</p>
             <p style={{ color: '#94a3b8' }}><b>Note:</b> The plots in this app are for data preview only. They are intended to help you verify your quantitation and explore your results — not to produce figures for publication. For publication-quality figures, export your data as CSV and re-plot in GraphPad Prism, Python, R, or your preferred tool.</p>
 
             <p style={{ fontWeight: 600, color: '#7dd3fc', marginBottom: 4 }}>Saving and loading analyses</p>
