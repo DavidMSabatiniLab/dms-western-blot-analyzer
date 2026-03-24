@@ -485,10 +485,11 @@ async function buildStackImages(file: File): Promise<StackImage[]> {
       ctx2d.putImageData(imageData, 0, 0)
 
       const fileName = pageCount > 1 ? `${baseName} (page ${pageIdx + 1})` : baseName
+      const dataUrl = offCanvas.toDataURL()
       result.push({
         id: uid(),
         fileName,
-        imgSrc: offCanvas.toDataURL(),
+        imgSrc: dataUrl,
         loadedImg: offCanvas,
         rawChannelR: r_ch, rawChannelG: g_ch, rawChannelB: b_ch,
         rawPixelW: w, rawPixelH: h,
@@ -532,6 +533,45 @@ async function buildStackImages(file: File): Promise<StackImage[]> {
     }
     img.onerror = () => reject(new Error('Could not load image — is it a valid PNG/JPG?'))
     img.src = url
+  })
+}
+
+// Recomputes all image canvases using a shared normalization range so that
+// relative brightness differences between exposures are preserved in the display.
+// Raw channel data (0-1 float) is unchanged — only loadedImg and imgSrc are updated.
+// Single-image stacks are returned unchanged (per-image normalization is fine there).
+function renormalizeForStack(images: StackImage[]): StackImage[] {
+  if (images.length <= 1) return images
+  // Find global lo/hi: min of per-image 0.5% lows, max of per-image 99.5% highs
+  let globalLo = Infinity, globalHi = -Infinity
+  for (const si of images) {
+    const pixCount = si.rawPixelW * si.rawPixelH
+    const sorted = Float32Array.from(si.rawChannelR).sort()
+    const lo = sorted[Math.max(0, Math.floor(pixCount * 0.005))]
+    const hi = sorted[Math.min(pixCount - 1, Math.floor(pixCount * 0.995))]
+    if (lo < globalLo) globalLo = lo
+    if (hi > globalHi) globalHi = hi
+  }
+  const globalScale = 255 / (globalHi - globalLo || 1e-6)
+  return images.map(si => {
+    const { rawChannelR: r_ch, rawChannelG: g_ch, rawChannelB: b_ch } = si
+    const w = si.rawPixelW, h = si.rawPixelH
+    const spp = si.isColorImage ? 3 : 1
+    const pixCount = w * h
+    const offCanvas = document.createElement('canvas')
+    offCanvas.width = w; offCanvas.height = h
+    const ctx2d = offCanvas.getContext('2d')!
+    const imageData = ctx2d.createImageData(w, h)
+    for (let i = 0; i < pixCount; i++) {
+      const vR = Math.max(0, Math.min(255, (r_ch[i] - globalLo) * globalScale)) | 0
+      const base = i * 4
+      imageData.data[base] = vR
+      imageData.data[base + 1] = spp > 1 ? (Math.max(0, Math.min(255, (g_ch[i] - globalLo) * globalScale)) | 0) : vR
+      imageData.data[base + 2] = spp > 1 ? (Math.max(0, Math.min(255, (b_ch[i] - globalLo) * globalScale)) | 0) : vR
+      imageData.data[base + 3] = 255
+    }
+    ctx2d.putImageData(imageData, 0, 0)
+    return { ...si, loadedImg: offCanvas, imgSrc: offCanvas.toDataURL() }
   })
 }
 
@@ -754,7 +794,8 @@ export default function App() {
 
   // Apply a stack of images as a fresh load — resets all analysis state.
   const freshLoad = (images: StackImage[]) => {
-    const first = images[0]
+    const normalized = renormalizeForStack(images)
+    const first = normalized[0]
     const isFilmScan = first.medianBrightness > 0.5
     setInvertSignal(isFilmScan)
     setInvertDisplay(!isFilmScan)
@@ -767,7 +808,7 @@ export default function App() {
     setBitDepth(first.bitDepth); setIsColorImage(first.isColorImage)
     setRoi(null); setStrips([]); setLanes([]); setStep(1)
     setBrightness(100); setContrast(100)
-    setStackImages(images)
+    setStackImages(normalized)
     setCurrentStackIdx(0)
     setStripSelection(new Map())
   }
@@ -874,7 +915,8 @@ export default function App() {
         }
       }
       const newStartIdx = existing.length
-      setStackImages(prev => [...prev, ...newImages])
+      const normalized = renormalizeForStack([...existing, ...newImages])
+      setStackImages(normalized)
       setCurrentStackIdx(newStartIdx)
     } catch (err) {
       setUploadError(err instanceof Error ? err.message : String(err))
@@ -1113,8 +1155,12 @@ export default function App() {
   // ── Pre-render adjusted image (cache) ──────────────────────────────────────
   // Rebuild only when image content or display adjustments change — NOT on every drag.
   // drawCanvas reads from this cache, keeping the hot drag path free of pixel loops.
+  // Reads the loadedImg directly from stackImagesRef so it never depends on loadedImgRef
+  // being up-to-date (avoids the race where imgSrc didn't change between two TIFFs).
   useEffect(() => {
-    const img = loadedImgRef.current
+    const stackSI = stackImagesRef.current[currentStackIdx]
+    const img = stackSI ? stackSI.loadedImg : loadedImgRef.current
+    if (stackSI) loadedImgRef.current = img  // keep ref in sync
     if (!img || !imgSrc || canvasDisplayW <= 0 || canvasDisplayH <= 0) {
       adjustedImgRef.current = null; return
     }
@@ -1144,7 +1190,7 @@ export default function App() {
     }
     adjustedImgRef.current = off
     setAdjustedImgVersion(v => v + 1)
-  }, [imgSrc, canvasDisplayW, canvasDisplayH, brightness, contrast, invertDisplay, viewOriginal])
+  }, [imgSrc, currentStackIdx, canvasDisplayW, canvasDisplayH, brightness, contrast, invertDisplay, viewOriginal])
 
   // ── Draw canvas ────────────────────────────────────────────────────────────
 
@@ -2177,18 +2223,14 @@ export default function App() {
               {/* ── Display-only adjustments ── */}
               <div style={{ borderTop: '1px solid #1e293b', paddingTop: 10 }}>
                 <div style={{ fontSize: 11, color: '#475569', fontWeight: 600, marginBottom: 6, textTransform: 'uppercase', letterSpacing: '0.05em' }}>Display only</div>
-                {stackImages.length > 1 ? (
-                  <div style={{ fontSize: 11, color: '#64748b', fontStyle: 'italic' }}>
-                    Image adjustments not available for stacks.
-                  </div>
-                ) : (<>
-                  <div style={{ fontSize: 11, color: '#64748b', marginBottom: 8 }}>
-                    {bitDepth}-bit · does not affect quantitation
-                  </div>
-                  <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, cursor: 'pointer', marginBottom: 10 }}>
-                    <input type="checkbox" checked={invertDisplay} onChange={e => setInvertDisplay(e.target.checked)} />
-                    <span>Invert display</span>
-                  </label>
+                <div style={{ fontSize: 11, color: '#64748b', marginBottom: 8 }}>
+                  {bitDepth}-bit · does not affect quantitation
+                </div>
+                <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, cursor: 'pointer', marginBottom: 10 }}>
+                  <input type="checkbox" checked={invertDisplay} onChange={e => setInvertDisplay(e.target.checked)} />
+                  <span>Invert display</span>
+                </label>
+                {stackImages.length <= 1 && (<>
                   <Slider label="Brightness" value={brightness} min={20} max={300} onChange={setBrightness} />
                   <Slider label="Contrast" value={contrast} min={20} max={300} onChange={setContrast} />
                   <div style={{ display: 'flex', gap: 4, marginTop: 6 }}>
@@ -2204,19 +2246,19 @@ export default function App() {
                     A/B compares your brightness/contrast edits — invert stays on.
                     Reset returns to original brightness &amp; contrast.
                   </div>
-                  <div style={{ borderTop: '1px solid #1e293b', marginTop: 10, paddingTop: 10 }}>
-                    <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, cursor: 'pointer' }}>
-                      <input type="checkbox" checked={showSaturation} onChange={e => setShowSaturation(e.target.checked)} />
-                      <span>Highlight saturated / clipped pixels</span>
-                    </label>
-                    {showSaturation && (
-                      <div style={{ fontSize: 10, color: '#94a3b8', marginTop: 5, lineHeight: 1.5, paddingLeft: 20 }}>
-                        <span style={{ color: '#f87171', fontWeight: 600 }}>■ Red</span> = saturated (max value — signal unreliable)<br />
-                        <span style={{ color: '#60a5fa', fontWeight: 600 }}>■ Blue</span> = clipped (zero value)
-                      </div>
-                    )}
-                  </div>
                 </>)}
+                <div style={{ borderTop: '1px solid #1e293b', marginTop: 10, paddingTop: 10 }}>
+                  <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, cursor: 'pointer' }}>
+                    <input type="checkbox" checked={showSaturation} onChange={e => setShowSaturation(e.target.checked)} />
+                    <span>Highlight saturated / clipped pixels</span>
+                  </label>
+                  {showSaturation && (
+                    <div style={{ fontSize: 10, color: '#94a3b8', marginTop: 5, lineHeight: 1.5, paddingLeft: 20 }}>
+                      <span style={{ color: '#f87171', fontWeight: 600 }}>■ Red</span> = saturated (max value — signal unreliable)<br />
+                      <span style={{ color: '#60a5fa', fontWeight: 600 }}>■ Blue</span> = clipped (zero value)
+                    </div>
+                  )}
+                </div>
               </div>
             </SideSection>
           )}
