@@ -1,2 +1,4 @@
 *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
 .antibody-input::placeholder { color: #334155; }
+.instructions-body p { margin-bottom: 10px; }
+.instructions-body ul { margin-bottom: 10px; }
