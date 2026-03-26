@@ -26,7 +26,7 @@ Open the app in your browser and click the **Instructions** button in the top to
 
 ## Supported formats
 
-- PNG, JPG
+- PNG, JPG, PDF
 - TIFF (including 16-bit grayscale from film scanners and imaging systems)
 - Multi-channel color images (select R, G, B, or composite channel for quantitation)
 
