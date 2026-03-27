@@ -1,6 +1,6 @@
 {
   "name": "dms-western-blot",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "DMS Western Blot Analyzer",
   "scripts": {
     "dev": "vite",
@@ -19,6 +19,8 @@
     "vite": "^5.0.10"
   },
   "dependencies": {
+    "@types/jszip": "^3.4.0",
+    "jszip": "^3.10.1",
     "plotly.js": "^2.35.3",
     "react": "^18.2.0",
     "react-dom": "^18.2.0",

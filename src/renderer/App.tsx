@@ -3,6 +3,7 @@ import React, {
 } from 'react'
 import Plotly from 'plotly.js'
 import UTIF from 'utif'
+import JSZip from 'jszip'
 
 declare const __APP_VERSION__: string
 // Display as "v1.0" — major.minor only (patch is for internal tracking)
@@ -289,6 +290,79 @@ function fitLogLinear(xs: number[], ys: number[]): { m: number; b: number } | nu
   return fitLinear(pos.map(i => Math.log10(xs[i])), pos.map(i => ys[i]))
 }
 
+// ─── TIFF encoder (minimal uncompressed, 8- or 16-bit grayscale or RGB) ──────
+function encodeTIFF(
+  pixels: Uint16Array | Uint8Array,
+  width: number, height: number,
+  samplesPerPixel: number,
+  bitsPerSample: number
+): ArrayBuffer {
+  const isRGB = samplesPerPixel === 3
+  const bytesPerSample = bitsPerSample / 8
+  const imageDataSize = width * height * samplesPerPixel * bytesPerSample
+
+  // Layout: 8-byte header | IFD | [RGB BitsPerSample extra bytes] | image data
+  const numEntries = 9
+  const ifdOffset = 8
+  const ifdSize = 2 + numEntries * 12 + 4   // count + entries + next-IFD ptr
+
+  let extraPos = ifdOffset + ifdSize
+  const bpsOffset = extraPos                  // where BitsPerSample array goes (RGB only)
+  if (isRGB) extraPos += 6                    // 3 × uint16
+  if (extraPos % 2 !== 0) extraPos += 1       // keep imageOffset 2-byte aligned
+  const imageOffset = extraPos
+
+  const buf = new ArrayBuffer(imageOffset + imageDataSize)
+  const v = new DataView(buf)
+
+  // Header — little-endian
+  v.setUint16(0, 0x4949, true); v.setUint16(2, 42, true); v.setUint32(4, ifdOffset, true)
+
+  let p = ifdOffset
+  v.setUint16(p, numEntries, true); p += 2
+
+  const short = (tag: number, val: number) => {
+    v.setUint16(p, tag, true); v.setUint16(p+2, 3, true); v.setUint32(p+4, 1, true)
+    v.setUint16(p+8, val, true); v.setUint16(p+10, 0, true); p += 12
+  }
+  const long = (tag: number, val: number) => {
+    v.setUint16(p, tag, true); v.setUint16(p+2, 4, true); v.setUint32(p+4, 1, true)
+    v.setUint32(p+8, val, true); p += 12
+  }
+  const multiShort = (tag: number, count: number, offset: number) => {
+    v.setUint16(p, tag, true); v.setUint16(p+2, 3, true); v.setUint32(p+4, count, true)
+    v.setUint32(p+8, offset, true); p += 12
+  }
+
+  // IFD entries — must be in ascending tag order
+  long(256, width)                                          // ImageWidth
+  long(257, height)                                         // ImageLength
+  if (isRGB) multiShort(258, 3, bpsOffset)                  // BitsPerSample (3 values)
+  else       short(258, bitsPerSample)                      // BitsPerSample (inline)
+  short(259, 1)                                             // Compression: none
+  short(262, isRGB ? 2 : 1)                                 // PhotometricInterpretation
+  long(273, imageOffset)                                    // StripOffsets
+  short(277, samplesPerPixel)                               // SamplesPerPixel
+  long(278, height)                                         // RowsPerStrip = full height
+  long(279, imageDataSize)                                  // StripByteCounts
+  v.setUint32(p, 0, true)                                   // next IFD = none
+
+  // BitsPerSample array for RGB
+  if (isRGB) {
+    v.setUint16(bpsOffset,   bitsPerSample, true)
+    v.setUint16(bpsOffset+2, bitsPerSample, true)
+    v.setUint16(bpsOffset+4, bitsPerSample, true)
+  }
+
+  // Pixel data
+  if (bitsPerSample === 16) {
+    new Uint16Array(buf, imageOffset).set(pixels as Uint16Array)
+  } else {
+    new Uint8Array(buf, imageOffset).set(pixels as Uint8Array)
+  }
+  return buf
+}
+
 // ─── Band detection ───────────────────────────────────────────────────────────
 
 function detectBandInLane(
@@ -433,11 +507,18 @@ function findLaneCenters(
     }
   }
 
-  // Greedily pick up to N strongest peaks, each at least half a lane-width apart
-  const minSep = Math.max(2, Math.floor(laneW * 0.5))
+  // Filter noise BEFORE greedy selection: keep only peaks with signal ≥ 25% of the
+  // strongest peak. Noise in empty lanes is typically far below this. Filtering first
+  // prevents noise peaks from filling greedy slots and triggering the early-return path,
+  // which would bypass all interpolation/extrapolation for strips with missing bands.
   peaks.sort((a, b) => b.val - a.val)
+  const maxPeakVal = peaks.length > 0 ? peaks[0].val : 0
+  const signalPeaks = maxPeakVal > 0 ? peaks.filter(p => p.val >= maxPeakVal * 0.25) : peaks
+
+  // Greedily pick up to N strongest signal peaks, each at least half a lane-width apart
+  const minSep = Math.max(2, Math.floor(laneW * 0.5))
   const selected: number[] = []
-  for (const p of peaks) {
+  for (const p of signalPeaks) {
     if (selected.every(s => Math.abs(s - p.col) >= minSep)) {
       selected.push(p.col)
       if (selected.length === n) break
@@ -451,9 +532,9 @@ function findLaneCenters(
   if (selected.length === n) return selected.map(c => x0 + c)
 
   // Partial match: assign found peaks to their closest lane slots using
-  // even-spacing as a reference, then interpolate/extrapolate the rest.
+  // even-spacing as a reference, then fill gaps.
   const evenCols = Array.from({ length: n }, (_, i) => cols * (i + 0.5) / n)
-  const assigned = new Map<number, number>() // slot index → col
+  const assigned = new Map<number, number>()
   const usedSlots = new Set<number>()
   for (const peakCol of selected) {
     let bestSlot = -1, bestDist = Infinity
@@ -468,28 +549,36 @@ function findLaneCenters(
   if (assigned.size < 2) return evenSpacing
 
   const assignedSlots = [...assigned.keys()].sort((a, b) => a - b)
-  const firstX = x0 + assigned.get(assignedSlots[0])!
-  const lastX  = x0 + assigned.get(assignedSlots[assignedSlots.length - 1])!
-  const avgSpacing = (lastX - firstX) / (assignedSlots[assignedSlots.length - 1] - assignedSlots[0])
-
   const result: number[] = new Array(n).fill(0)
   for (const [slot, col] of assigned) result[slot] = x0 + col
+
+  // Anchor positions: estimated center of lane 0 and lane n-1 based on strip width.
+  // These anchor the extrapolation so that missing lanes at the ends of a strip are
+  // placed using the strip geometry rather than blindly projecting the detected spacing.
+  const leftAnchor  = lx + lw / (2 * n)             // estimated center of lane 0
+  const rightAnchor = lx + lw - lw / (2 * n)        // estimated center of lane n-1
 
   for (let i = 0; i < n; i++) {
     if (assigned.has(i)) continue
     const left  = assignedSlots.filter(s => s < i)
     const right = assignedSlots.filter(s => s > i)
     if (left.length > 0 && right.length > 0) {
-      // Interpolate between nearest assigned neighbors
+      // Interpolate between nearest detected neighbours
       const sl = left[left.length - 1], sr = right[0]
       const t = (i - sl) / (sr - sl)
       result[i] = result[sl] + t * (result[sr] - result[sl])
     } else if (left.length > 0) {
-      // Extrapolate rightward using average spacing
-      result[i] = result[assignedSlots[assignedSlots.length - 1]] + (i - assignedSlots[assignedSlots.length - 1]) * avgSpacing
+      // Extrapolate rightward: space evenly from last detected band to strip right edge
+      const lastSlot = assignedSlots[assignedSlots.length - 1]
+      const anchor = Math.max(result[lastSlot] + laneW * 0.5, rightAnchor)
+      const spacing = (anchor - result[lastSlot]) / (n - 1 - lastSlot)
+      result[i] = result[lastSlot] + (i - lastSlot) * spacing
     } else {
-      // Extrapolate leftward using average spacing
-      result[i] = result[assignedSlots[0]] - (assignedSlots[0] - i) * avgSpacing
+      // Extrapolate leftward: space evenly from strip left edge to first detected band
+      const firstSlot = assignedSlots[0]
+      const anchor = Math.min(result[firstSlot] - laneW * 0.5, leftAnchor)
+      const spacing = (result[firstSlot] - anchor) / firstSlot
+      result[i] = result[firstSlot] - (firstSlot - i) * spacing
     }
   }
 
@@ -593,19 +682,18 @@ async function buildStackImages(file: File): Promise<StackImage[]> {
 
       const pixCount = w * h
       const sorted = Float32Array.from(r_ch).sort()
-      const loPerc = sorted[Math.max(0, Math.floor(pixCount * 0.005))]
-      const hiPerc = sorted[Math.min(pixCount - 1, Math.floor(pixCount * 0.995))]
-      const scale = 255 / (hiPerc - loPerc || 1e-6)
       const offCanvas = document.createElement('canvas')
       offCanvas.width = w; offCanvas.height = h
       const ctx2d = offCanvas.getContext('2d')!
       const imageData = ctx2d.createImageData(w, h)
+      // Linear mapping: raw 0–1 float → 0–255 display, no stretch.
+      // User applies levels via the Levels editor after loading.
       for (let i = 0; i < pixCount; i++) {
-        const vR = Math.max(0, Math.min(255, (r_ch[i] - loPerc) * scale)) | 0
+        const vR = Math.max(0, Math.min(255, r_ch[i] * 255)) | 0
         const base = i * 4
         imageData.data[base] = vR
-        imageData.data[base + 1] = spp > 1 ? (Math.max(0, Math.min(255, (g_ch[i] - loPerc) * scale)) | 0) : vR
-        imageData.data[base + 2] = spp > 1 ? (Math.max(0, Math.min(255, (b_ch[i] - loPerc) * scale)) | 0) : vR
+        imageData.data[base + 1] = spp > 1 ? (Math.max(0, Math.min(255, g_ch[i] * 255)) | 0) : vR
+        imageData.data[base + 2] = spp > 1 ? (Math.max(0, Math.min(255, b_ch[i] * 255)) | 0) : vR
         imageData.data[base + 3] = 255
       }
       ctx2d.putImageData(imageData, 0, 0)
@@ -668,17 +756,6 @@ async function buildStackImages(file: File): Promise<StackImage[]> {
 // Single-image stacks are returned unchanged (per-image normalization is fine there).
 function renormalizeForStack(images: StackImage[]): StackImage[] {
   if (images.length <= 1) return images
-  // Find global lo/hi: min of per-image 0.5% lows, max of per-image 99.5% highs
-  let globalLo = Infinity, globalHi = -Infinity
-  for (const si of images) {
-    const pixCount = si.rawPixelW * si.rawPixelH
-    const sorted = Float32Array.from(si.rawChannelR).sort()
-    const lo = sorted[Math.max(0, Math.floor(pixCount * 0.005))]
-    const hi = sorted[Math.min(pixCount - 1, Math.floor(pixCount * 0.995))]
-    if (lo < globalLo) globalLo = lo
-    if (hi > globalHi) globalHi = hi
-  }
-  const globalScale = 255 / (globalHi - globalLo || 1e-6)
   return images.map(si => {
     const { rawChannelR: r_ch, rawChannelG: g_ch, rawChannelB: b_ch } = si
     const w = si.rawPixelW, h = si.rawPixelH
@@ -689,11 +766,11 @@ function renormalizeForStack(images: StackImage[]): StackImage[] {
     const ctx2d = offCanvas.getContext('2d')!
     const imageData = ctx2d.createImageData(w, h)
     for (let i = 0; i < pixCount; i++) {
-      const vR = Math.max(0, Math.min(255, (r_ch[i] - globalLo) * globalScale)) | 0
+      const vR = Math.max(0, Math.min(255, r_ch[i] * 255)) | 0
       const base = i * 4
       imageData.data[base] = vR
-      imageData.data[base + 1] = spp > 1 ? (Math.max(0, Math.min(255, (g_ch[i] - globalLo) * globalScale)) | 0) : vR
-      imageData.data[base + 2] = spp > 1 ? (Math.max(0, Math.min(255, (b_ch[i] - globalLo) * globalScale)) | 0) : vR
+      imageData.data[base + 1] = spp > 1 ? (Math.max(0, Math.min(255, g_ch[i] * 255)) | 0) : vR
+      imageData.data[base + 2] = spp > 1 ? (Math.max(0, Math.min(255, b_ch[i] * 255)) | 0) : vR
       imageData.data[base + 3] = 255
     }
     ctx2d.putImageData(imageData, 0, 0)
@@ -724,7 +801,9 @@ export default function App() {
   const loadedImgRef = useRef<HTMLImageElement | HTMLCanvasElement | null>(null)
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const containerRef = useRef<HTMLDivElement>(null)
-  const [canvasDisplayW, setCanvasDisplayW] = useState(800)
+  const tablesRef = useRef<HTMLDivElement>(null)
+  const [rawContainerW, setRawContainerW] = useState(800)
+  const [containerH, setContainerH] = useState(900)
 
   const [step, setStep] = useState<Step>(1)
   const [roi, setRoi] = useState<ROI | null>(null)
@@ -738,12 +817,18 @@ export default function App() {
   const [bgDrawStrip, setBgDrawStrip] = useState<string | null>(null)
   const [plotsExpanded, setPlotsExpanded] = useState(false)
   const [showInstructions, setShowInstructions] = useState(false)
+  const [zipFilenameEditing, setZipFilenameEditing] = useState<string | null>(null)
+  const [exportInverted, setExportInverted] = useState(false)
   const [detecting, setDetecting] = useState(false)
   const [bandPadding, setBandPadding] = useState(18)
   const [brightness, setBrightness] = useState(100)
   const [contrast, setContrast] = useState(100)
+  const [levelLo, setLevelLo] = useState(0)
+  const [levelMid, setLevelMid] = useState(128)
+  const [levelHi, setLevelHi] = useState(255)
   const [invertDisplay, setInvertDisplay] = useState(false)
   const [viewOriginal, setViewOriginal] = useState(false)
+  const [zoomPct, setZoomPct] = useState(100)
   const [showSaturation, setShowSaturation] = useState(false)
   const [adjustedImgVersion, setAdjustedImgVersion] = useState(0)
   const [useBgSubtract, setUseBgSubtract] = useState(false)
@@ -829,6 +914,37 @@ export default function App() {
     return out
   }, [rawChannelR, rawChannelG, rawChannelB, channelMode])
 
+  // Cap canvas height to ~80% of container so tables below are reachable by scrolling.
+  // When the image is tall (portrait), reduce canvasDisplayW to maintain aspect ratio.
+  // Histogram: 256-bin count of the R channel in linear 0–255 display space.
+  const histData = useMemo((): number[] | null => {
+    if (!rawChannelR) return null
+    const bins = new Array(256).fill(0)
+    for (let i = 0; i < rawChannelR.length; i++) {
+      bins[Math.min(255, Math.floor(rawChannelR[i] * 255))]++
+    }
+    return bins
+  }, [rawChannelR])
+
+  // Percentile-based auto levels (0.5–99.5), in 0–255 display space.
+  const autoLevels = useMemo(() => {
+    if (!rawChannelR) return { lo: 0, hi: 255 }
+    const sorted = Float32Array.from(rawChannelR).sort()
+    const n = sorted.length
+    const lo = Math.round(sorted[Math.max(0, Math.floor(n * 0.005))] * 255)
+    const hi = Math.round(sorted[Math.min(n - 1, Math.floor(n * 0.995))] * 255)
+    return { lo, hi }
+  }, [rawChannelR])
+
+  const canvasDisplayW = useMemo(() => {
+    if (!imgW || !imgH) return rawContainerW
+    const scaledW = Math.round(rawContainerW * zoomPct / 100)
+    const maxH = Math.round(containerH * 0.80)
+    const uncappedH = Math.round(scaledW * imgH / imgW)
+    if (uncappedH <= maxH) return scaledW
+    return Math.max(200, Math.round(maxH * imgW / imgH))
+  }, [rawContainerW, containerH, imgW, imgH, zoomPct])
+
   const canvasDisplayH = useMemo(() => {
     if (!imgW || !imgH) return 500
     return Math.round(canvasDisplayW * imgH / imgW)
@@ -840,7 +956,9 @@ export default function App() {
     const measure = () => {
       if (containerRef.current) {
         const w = containerRef.current.clientWidth - 2
-        if (w > 200) setCanvasDisplayW(w)
+        const h = containerRef.current.clientHeight
+        if (w > 200) setRawContainerW(w)
+        if (h > 100) setContainerH(h)
       }
     }
     measure()
@@ -878,6 +996,8 @@ export default function App() {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement)?.tagName
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return
       if (e.key === 'Escape') {
         setBgDrawStrip(null); setSelectedBand(null); setSelectedBgStrip(null); return
       }
@@ -935,6 +1055,7 @@ export default function App() {
     setBitDepth(first.bitDepth); setIsColorImage(first.isColorImage)
     setRoi(null); setStrips([]); setLanes([]); setStep(1)
     setBrightness(100); setContrast(100)
+    setLevelLo(0); setLevelMid(128); setLevelHi(255)
     setStackImages(normalized)
     setCurrentStackIdx(0)
     setStripSelection(new Map())
@@ -1197,8 +1318,9 @@ export default function App() {
         ctx.drawImage(img, 0, 0)
       }
 
+      const numLanes = currentLanes.length
+
       setStrips(prev => prev.map(strip => {
-        const numLanes = currentLanes.length
         const effectiveW = r.w - strip.xTrimL - strip.xTrimR
         const laneW = effectiveW / numLanes
         const leftEdge = r.x + strip.xOffset + strip.xTrimL
@@ -1227,10 +1349,15 @@ export default function App() {
           ? detectedYs[Math.floor(detectedYs.length / 2)]
           : strip.yCenter
 
-        // Detect x-centers from the strip's horizontal profile so boxes snap to
-        // where bands actually are, rather than assuming they fill edge-to-edge.
+        // Lane x-centers: detected peaks snapped to band positions; missing lanes
+        // interpolated between neighbours or extrapolated using strip edges as anchors.
         const sry = strip.yCenter - strip.height / 2
-        const laneXCenters = findLaneCenters(ctx, leftEdge, sry, effectiveW, strip.height, numLanes, laneW)
+        const rawLaneXCenters = findLaneCenters(ctx, leftEdge, sry, effectiveW, strip.height, numLanes, laneW)
+        // Clamp each center so band boxes never exceed the strip's horizontal extent
+        const halfBoxW = proposedW / 2
+        const laneXCenters = rawLaneXCenters.map(cx =>
+          Math.max(leftEdge + halfBoxW, Math.min(leftEdge + effectiveW - halfBoxW, cx))
+        )
 
         const newCenters: (BandCenter | null)[] = strip.bandCenters.map((existing, gi) => {
           if (!currentLanes[gi]?.active) return existing
@@ -1294,6 +1421,81 @@ export default function App() {
 
   const allApproved = strips.length > 0 && strips.every(s => s.approved)
 
+  const sanitizeFilename = (s: string) => s.replace(/[^a-zA-Z0-9_-]/g, '_').replace(/_+/g, '_').replace(/^_|_$/, '')
+
+  const exportStripTIFFs = async (customZipName?: string) => {
+    if (!roi) return
+    const zip = new JSZip()
+    const baseFileName = sanitizeFilename(imgFileName || 'blot')
+    const zipName = customZipName ? sanitizeFilename(customZipName) || baseFileName + '_strips' : baseFileName + '_strips'
+
+    for (const strip of strips) {
+      // Determine source image: assigned stack image, or current image
+      let srcR: Float32Array, srcG: Float32Array, srcB: Float32Array
+      let srcW: number, srcH: number, srcIsColor: boolean, srcBitDepth: number
+
+      if (stackImages.length > 1 && stripSelection.has(strip.id)) {
+        const si = stackImages.find(s => s.id === stripSelection.get(strip.id))
+        if (!si) continue
+        srcR = si.rawChannelR; srcG = si.rawChannelG; srcB = si.rawChannelB
+        srcW = si.rawPixelW; srcH = si.rawPixelH
+        srcIsColor = si.isColorImage; srcBitDepth = si.bitDepth
+      } else {
+        if (!rawChannelR || !rawChannelG || !rawChannelB) continue
+        srcR = rawChannelR; srcG = rawChannelG; srcB = rawChannelB
+        srcW = rawPixelW; srcH = rawPixelH
+        srcIsColor = isColorImage; srcBitDepth = bitDepth
+      }
+
+      // Crop to strip row across full ROI width, in image pixel coordinates
+      const x0 = Math.max(0, Math.round(roi.x))
+      const y0 = Math.max(0, Math.round(strip.yCenter - strip.height / 2))
+      const x1 = Math.min(srcW, Math.round(roi.x + roi.w))
+      const y1 = Math.min(srcH, Math.round(strip.yCenter + strip.height / 2))
+      const cropW = x1 - x0, cropH = y1 - y0
+      if (cropW <= 0 || cropH <= 0) continue
+
+      // Export raw pixel values — identical to the original image within the strip region.
+      // rawChannel values are normalized 0–1 from the source bit depth; scale back to 16-bit.
+      // For a 16-bit source this recovers the exact original values. For 8-bit sources the
+      // values are proportionally scaled into the 16-bit range (visually identical).
+      // exportInverted = "ensure output has dark bands on white background"
+      // Inversion is only needed when the source has bright bands (invertSignal=false).
+      // For dark-band images (invertSignal=true) the raw data is already dark-on-white.
+      const shouldInvert = exportInverted && !invertSignal
+      const applyInvert = (v: number) => shouldInvert ? 65535 - v : v
+      const toU16 = (v: number) => Math.round(v * 65535)
+
+      let tiffBuf: ArrayBuffer
+      if (srcIsColor) {
+        const px = new Uint16Array(cropW * cropH * 3)
+        let i = 0
+        for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) {
+          const idx = y * srcW + x
+          px[i++] = applyInvert(toU16(srcR[idx]))
+          px[i++] = applyInvert(toU16(srcG[idx]))
+          px[i++] = applyInvert(toU16(srcB[idx]))
+        }
+        tiffBuf = encodeTIFF(px, cropW, cropH, 3, 16)
+      } else {
+        const px = new Uint16Array(cropW * cropH)
+        let i = 0
+        for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++)
+          px[i++] = applyInvert(toU16(srcR[y * srcW + x]))
+        tiffBuf = encodeTIFF(px, cropW, cropH, 1, 16)
+      }
+
+      zip.file(`${baseFileName}_${sanitizeFilename(strip.name)}_strip.tif`, tiffBuf)
+    }
+
+    const blob = await zip.generateAsync({ type: 'blob' })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url; a.download = `${zipName}.zip`
+    document.body.appendChild(a); a.click()
+    document.body.removeChild(a); URL.revokeObjectURL(url)
+  }
+
   // ── Pre-render adjusted image (cache) ──────────────────────────────────────
   // Rebuild only when image content or display adjustments change — NOT on every drag.
   // drawCanvas reads from this cache, keeping the hot drag path free of pixel loops.
@@ -1312,13 +1514,26 @@ export default function App() {
     ctx.drawImage(img, 0, 0, canvasDisplayW, canvasDisplayH)
     const effectiveB = viewOriginal ? 100 : brightness
     const effectiveC = viewOriginal ? 100 : contrast
-    if (invertDisplay || effectiveB !== 100 || effectiveC !== 100) {
+    const effectiveLo = viewOriginal ? 0 : levelLo
+    const effectiveMid = viewOriginal ? 128 : levelMid
+    const effectiveHi = viewOriginal ? 255 : levelHi
+    const levelsActive = effectiveLo !== 0 || effectiveMid !== 128 || effectiveHi !== 255
+    if (invertDisplay || effectiveB !== 100 || effectiveC !== 100 || levelsActive) {
       const imageData = ctx.getImageData(0, 0, canvasDisplayW, canvasDisplayH)
       const d = imageData.data
       const bFactor = effectiveB / 100
       const cFactor = effectiveC / 100
+      // Pre-compute levels LUT (0–255 → 0–255)
+      const lut = new Uint8Array(256)
+      const range = effectiveHi - effectiveLo || 1
+      const midNorm = Math.max(0.001, Math.min(0.999, (effectiveMid - effectiveLo) / range))
+      const gamma = Math.log(0.5) / Math.log(midNorm)
+      for (let v = 0; v < 256; v++) {
+        const x = Math.max(0, Math.min(1, (v - effectiveLo) / range))
+        lut[v] = Math.max(0, Math.min(255, Math.round(Math.pow(x, gamma) * 255)))
+      }
       for (let i = 0; i < d.length; i += 4) {
-        let r = d[i], g = d[i + 1], b = d[i + 2]
+        let r = lut[d[i]], g = lut[d[i + 1]], b = lut[d[i + 2]]
         if (invertDisplay) { r = 255 - r; g = 255 - g; b = 255 - b }
         r = r * bFactor; g = g * bFactor; b = b * bFactor
         r = (r - 128) * cFactor + 128
@@ -1332,7 +1547,7 @@ export default function App() {
     }
     adjustedImgRef.current = off
     setAdjustedImgVersion(v => v + 1)
-  }, [imgSrc, currentStackIdx, canvasDisplayW, canvasDisplayH, brightness, contrast, invertDisplay, viewOriginal])
+  }, [imgSrc, currentStackIdx, canvasDisplayW, canvasDisplayH, brightness, contrast, levelLo, levelMid, levelHi, invertDisplay, viewOriginal])
 
   // ── Draw canvas ────────────────────────────────────────────────────────────
 
@@ -1732,7 +1947,8 @@ export default function App() {
       const hit = hitStripPart(ix, iy)
       if (hit) {
         setActiveStripId(hit.id)
-        const s = stripsRef.current.find(s => s.id === hit.id)!
+        const s = stripsRef.current.find(s => s.id === hit.id)
+        if (!s) return
         if (hit.part === 'body')
           setDrag({ type: 'strip-move', id: hit.id, startIX: ix, startIY: iy, origXOffset: s.xOffset, origYCenter: s.yCenter })
         else
@@ -1745,28 +1961,32 @@ export default function App() {
       const bgHit = hitBgBox(ix, iy)
       if (bgHit) {
         setSelectedBgStrip(bgHit); setSelectedBand(null)
-        const s = stripsRef.current.find(st => st.id === bgHit)!
-        setDrag({ type: 'bg-move', stripId: bgHit, startIX: ix, startIY: iy, origCX: s.bgBox!.cx, origCY: s.bgBox!.cy })
+        const s = stripsRef.current.find(st => st.id === bgHit)
+        if (!s?.bgBox) return
+        setDrag({ type: 'bg-move', stripId: bgHit, startIX: ix, startIY: iy, origCX: s.bgBox.cx, origCY: s.bgBox.cy })
         return
       }
       if (hitRotationHandle(ix, iy)) {
-        const sel = selectedBandRef.current!
-        const s = stripsRef.current.find(st => st.id === sel.stripId)!
-        const bc = s.bandCenters[sel.gi]!
+        const sel = selectedBandRef.current
+        const s = sel ? stripsRef.current.find(st => st.id === sel.stripId) : null
+        const bc = sel ? s?.bandCenters[sel.gi] : null
+        if (!sel || !s || !bc) return
         setDrag({ type: 'band-rotate', stripId: sel.stripId, gi: sel.gi, bcx: bc.cx, bcy: bc.cy, startMouseAngle: Math.atan2(iy - bc.cy, ix - bc.cx) * 180 / Math.PI, origRotation: bc.rotation })
         return
       }
       if (hitResizeHandle(ix, iy)) {
-        const sel = selectedBandRef.current!
-        const s = stripsRef.current.find(st => st.id === sel.stripId)!
+        const sel = selectedBandRef.current
+        const s = sel ? stripsRef.current.find(st => st.id === sel.stripId) : null
+        if (!sel || !s) return
         setDrag({ type: 'band-resize', stripId: sel.stripId, startIX: ix, startIY: iy, origW: s.boxW, origH: s.boxH })
         return
       }
       const bHit = hitBand(ix, iy)
       if (bHit) {
         setSelectedBand(bHit); setSelectedBgStrip(null)
-        const s = stripsRef.current.find(st => st.id === bHit.stripId)!
-        const r = roiRef.current!
+        const s = stripsRef.current.find(st => st.id === bHit.stripId)
+        const r = roiRef.current
+        if (!s || !r) return
         const info = getBandInfo(s, bHit.gi, r)
         setDrag({ type: 'band-move', stripId: bHit.stripId, gi: bHit.gi, startIX: ix, startIY: iy, origCX: info.cx, origCY: info.cy })
       } else {
@@ -2051,7 +2271,7 @@ export default function App() {
     const saveObj = {
       version: 1, imgDataUrl, imgFileName, bitDepth, isColorImage,
       rawPixelW, rawPixelH, roi, strips, lanes,
-      step, channelMode, invertSignal, invertDisplay, brightness, contrast,
+      step, channelMode, invertSignal, invertDisplay, brightness, contrast, levelLo, levelMid, levelHi,
       bandPadding, useBgSubtract, fitType, plotType, showDoseResponse,
       overlapPlots, overlapStrips, overlapGroups, connectLines, seriesList,
       plotAxisSettings: Object.fromEntries(plotAxisSettings), antibodyInput,
@@ -2070,7 +2290,7 @@ export default function App() {
       try {
         const data = JSON.parse(ev.target!.result as string)
         const img = new Image()
-        img.onload = () => {
+        img.onload = () => { try {
           const w = img.naturalWidth, h = img.naturalHeight
           const off = document.createElement('canvas')
           off.width = w; off.height = h
@@ -2102,6 +2322,9 @@ export default function App() {
           setInvertDisplay(data.invertDisplay ?? false)
           setBrightness(data.brightness ?? 100)
           setContrast(data.contrast ?? 100)
+          setLevelLo(data.levelLo ?? 0)
+          setLevelMid(data.levelMid ?? 128)
+          setLevelHi(data.levelHi ?? 255)
           setBandPadding(data.bandPadding ?? 18)
           setUseBgSubtract(data.useBgSubtract ?? false)
           setFitType(data.fitType ?? '4pl')
@@ -2133,7 +2356,9 @@ export default function App() {
           setStripSelection(new Map())
           // Clear suppression flag after effects have run
           setTimeout(() => { skipDetectionRef.current = false }, 50)
-        }
+        } catch (err) {
+          setUploadError(`Failed to restore image from save file: ${err instanceof Error ? err.message : String(err)}`)
+        }}
         img.onerror = () => setUploadError('Failed to restore image from save file')
         img.src = data.imgDataUrl
       } catch (err) {
@@ -2200,6 +2425,8 @@ export default function App() {
 
             <p style={{ fontWeight: 600, color: '#7dd3fc', marginBottom: 4, marginTop: 16 }}>Step 1 — Load Image &amp; ROI</p>
             <p style={{ marginTop: 0 }}>Drag and drop or click to upload your blot image. Supported formats: PNG, JPG, TIFF (including multi-page), and PDF. To load a stack of multiple exposures, select multiple files at once. In the <b>Image Adjustments &amp; Analysis</b> panel, use the Brightness and Contrast sliders and the <b>Invert display</b> toggle to improve visibility — these display settings do not affect quantitation. Use <b>A/B compare</b> to compare your adjusted view against the original. Note: Brightness, Contrast, and A/B compare are not available when a stack is loaded — use them on single images only. The <b>Highlight saturated / clipped pixels</b> toggle marks overexposed and zero-value pixels on the canvas — useful for checking image quality before quantitating, and available for stacks. The <b>Dark bands on white background</b> checkbox sets signal polarity for quantitation; the app auto-detects this on upload but you can override it if needed.</p>
+            <p>The <b>Levels</b> editor provides finer control over how the image is displayed. It shows a histogram of pixel brightness and three draggable markers — <b>Lo</b>, <b>Mid</b>, and <b>Hi</b> — that remap the input brightness range to full black–white output. Dragging Lo rightward clips the shadows to black; dragging Hi leftward clips the highlights to white; dragging Mid (the gamma handle between them) brightens or darkens midtones non-linearly. An <b>Auto levels</b> button sets Lo and Hi to the 1st and 99th percentile of the image brightness distribution, which is a good starting point for most blots. Like Brightness/Contrast, Levels affects display only and has no effect on quantitation.</p>
+            <p>Use the <b>Zoom</b> control below the canvas (–/+ buttons or a numeric input) to scale the canvas view from 10% to 100%. Zooming in makes it easier to inspect and adjust band boxes on dense blots. The zoom affects display only — all coordinates and measurements remain at full resolution.</p>
             <p>Click and drag on the image to define a Region of Interest (ROI) that spans all the lanes and strips you want to analyze. Resize it by dragging any edge. If your original image is very large, use the <b>Crop image to ROI</b> button to permanently trim the image to just the ROI — this is only available before any antibody strips are defined, and is irreversible within the session. When drawing the ROI before cropping, leave a margin of empty blot space around the bands — you will need room outside the strip boundaries to place background subtraction boxes later.</p>
 
             <p style={{ fontWeight: 600, color: '#7dd3fc', marginBottom: 4, marginTop: 20 }}>Step 2 — Designate Antibodies</p>
@@ -2215,7 +2442,7 @@ export default function App() {
 
             <p style={{ fontWeight: 600, color: '#7dd3fc', marginBottom: 4, marginTop: 20 }}>Step 3 — Label Lanes &amp; Quantitate</p>
             <p style={{ marginTop: 0 }}><b>Lanes</b> correspond to sample columns. Add lanes and assign each a label and optionally a concentration or time point. Optionally, mark one lane per group as <b>CTRL</b> — the signal in every other lane will be divided by the ctrl lane's signal, yielding a normalized ratio. A ctrl lane always reports a value of 1.0. You can have multiple control groups if you have two independent experiments or time courses side by side on the same blot — designate one ctrl lane per group and each non-ctrl lane is normalized to the nearest ctrl. If no ctrl lane is designated, raw signals are reported without normalization.</p>
-            <p>When multiple ctrl groups are defined, a <b>Series names</b> panel appears below the lane list. Each series corresponds to one ctrl group. Give each a meaningful name (e.g., "Vehicle", "Treatment A") — these labels appear in the plot legend when you use the <b>Separate ctrl groups?</b> option in the plot panel.</p>
+            <p>When multiple ctrl groups are defined, a <b>Series names</b> panel appears below the lane list. Each series corresponds to one ctrl group. Give each a meaningful name (e.g., "Vehicle", "Treatment A") — these labels appear in the plot legend when you use the <b>Show each series in its own plot</b> option in the plot panel.</p>
             <p>Lanes are listed in physical left-to-right order by default. If your samples were run in a non-logical order on the gel (for example, a dose series that does not run low-to-high from left to right), use the <b>Reorder lanes</b> button to assign a custom display order. Each lane gets an editable number input — edit all the numbers freely, then click <b>Done reordering</b> to apply. The lane list, quantitation table, and bar charts will re-sort at that point. Use <b>Reset order</b> to return to physical left-to-right order at any time. To wipe all lanes and start the lane configuration over, use <b>Remove all lanes</b> — this clears every lane, band center, and approval for all strips.</p>
             <p><b>Important:</b> Lane reordering affects the data table and bar charts only. It has no effect on scatter plots. In scatter plots, each point is positioned on the x-axis by its assigned concentration or time value — not by its lane position — so a dose-response curve will always display correctly regardless of the physical order samples were run on the gel. If a lane has no concentration or time value assigned, scatter plot points fall back to being labeled by lane name.</p>
             <p>In the <b>Band Detection &amp; Approval</b> panel, click <b>Re-run autodetection</b> to automatically locate band centers within each strip/lane intersection. Here is how the detection works:</p>
@@ -2255,9 +2482,15 @@ export default function App() {
             <p style={{ color: '#94a3b8', fontSize: 12 }}><b>Note:</b> Background subtraction can occasionally produce negative values in lanes with very faint or absent bands if the local background is higher than the band signal. These will appear as small negative numbers in the data table — this is expected behavior and indicates that the signal in those lanes is indistinguishable from background.</p>
 
             <p style={{ fontWeight: 600, color: '#7dd3fc', marginBottom: 4, marginTop: 20 }}>Viewing plots and exporting data</p>
-            <p style={{ marginTop: 0 }}>Switch to the <b>Plot Preview</b> panel on the right. Choose between <b>Scatter</b> (normalized signal vs. concentration/time) and <b>Bar</b> (signal per lane). In Scatter mode, additional options appear: <b>Connect points with lines</b> draws lines between data points; <b>Dose-response curves (semilog + EC50)</b> fits a curve to each strip and annotates the EC50. Use <b>Overlap plots?</b> to overlay multiple antibody strips on a single combined plot. If two or more ctrl lanes are defined, a <b>Separate ctrl groups?</b> option appears — this splits each ctrl group into its own plot. Export individual plots as PNG using the <b>Export PNG</b> button below each plot.</p>
-            <p>Below the canvas, use the <b>Export CSV</b> buttons to download quantitation data. If you are working with an image stack and have assigned source images to strips via the <b>Curated Strip Export</b> panel, a separate <b>Export CSV</b> button appears in that section — the exported file includes a <b>Source Image</b> column identifying which exposure each measurement came from.</p>
+            <p style={{ marginTop: 0 }}>Switch to the <b>Plot Preview</b> panel on the right. Choose between <b>Scatter</b> (normalized signal vs. concentration/time) and <b>Bar</b> (signal per lane). In Scatter mode, additional options appear: <b>Connect points with lines</b> draws lines between data points; <b>Dose-response curves (semilog + EC50)</b> fits a curve to each strip and annotates the EC50. Use <b>Overlap plots?</b> to overlay multiple antibody strips on a single combined plot. If two or more ctrl lanes are defined, a <b>Show each series in its own plot</b> option appears — this splits each series into its own plot per antibody.</p>
+            <p>Each plot has <b>Axis overrides</b> inputs below it (Y min/max/ticks and X min/max/ticks). Leave them blank to let the app scale axes automatically. Enter a value to fix that axis limit or tick count — useful when you want consistent axis ranges across multiple antibody plots for comparison. Changes take effect immediately without re-running detection.</p>
+            <p>Export individual plots using the buttons below each plot. <b>Export PNG</b> exports a raster image — use the scale selector (1× – 4×, default 3×) to control resolution; 3× gives a high-resolution image suitable for most uses. <b>Export SVG</b> exports a fully editable vector file that opens in Adobe Illustrator, Affinity Designer, or Inkscape — all lines, markers, axes, and text are individually selectable objects. The SVG also uses the same scale selector to set the coordinate space size. Both formats ask you to confirm a filename before downloading.</p>
+            <p>Below the plots, use the <b>Export CSV</b> buttons to download quantitation data as spreadsheet-ready files. Two tables are available: the full detailed table (raw totals, background, and final signal per lane) and a simplified normalized-signal table. If you are working with an image stack and have assigned source images to strips via the <b>Curated Strip Export</b> panel, a separate <b>Export CSV</b> button appears in that section — the exported file includes a <b>Source Image</b> column identifying which exposure each measurement came from.</p>
             <p style={{ color: '#94a3b8' }}><b>Note:</b> The plots in this app are for data preview only. They are intended to help you verify your quantitation and explore your results — not to produce figures for publication. For publication-quality figures, export your data as CSV and re-plot in GraphPad Prism, Python, R, or your preferred tool.</p>
+
+            <p style={{ fontWeight: 600, color: '#7dd3fc', marginBottom: 4, marginTop: 20 }}>Export Strip TIFFs</p>
+            <p style={{ marginTop: 0 }}>The <b>Data tables &amp; strip exports</b> section (scroll down past the plots) includes an <b>Export Strip TIFFs</b> panel. This exports one cropped TIFF per antibody strip — each TIFF contains only the rows of the original image corresponding to that strip, at full ROI width, in 16-bit grayscale. The pixel values are taken directly from the raw source image with no display adjustments applied, so the TIFFs faithfully represent the original data regardless of any brightness, contrast, or levels settings you have applied in the app.</p>
+            <p>If your blot image has <b>bright bands on a dark background</b> (e.g. from a fluorescence imager or a chemiluminescence camera), check <b>Export inverted (dark bands on white background)</b> before downloading. This flips the pixel values so the exported TIFFs look like traditional film western blots — dark bands on a white membrane — which is the conventional format for figures. If your image already has dark bands on a white background (e.g. a scanned film), leave this box unchecked; the TIFF will export exactly as captured. All strips are exported together in a single ZIP archive.</p>
 
             <p style={{ fontWeight: 600, color: '#7dd3fc', marginBottom: 4 }}>Saving and loading analyses</p>
             <p style={{ marginTop: 0 }}>Use the <b>💾 Save</b> button in the header to save your entire analysis — image, ROI, strips, lanes, band positions, and all settings — to a single <b>.wba</b> file. You will be prompted to choose a filename before the file downloads. To resume later, click <b>📂 Load</b> and select the .wba file; everything will be restored exactly as you left it, including manually adjusted band boxes.</p>
@@ -2267,15 +2500,27 @@ export default function App() {
             <ul style={{ marginTop: 0, paddingLeft: 20 }}>
               <li>The app auto-detects image polarity on upload. Images from a chemiluminescence imager (dark background, bright bands) will have <b>Invert display</b> automatically turned on, showing the image as dark bands on a white background for easier viewing — uncheck it if you want to see the original captured image. If your quantitated values look wrong or inverted (e.g. strong-looking bands producing low numbers), toggle the <b>Dark bands on white background</b> checkbox in <b>Image Adjustments &amp; Analysis</b> to override the auto-detection.</li>
               <li>Concentration/time units set on the first lane propagate to all lanes automatically. You can override the unit on any individual lane afterward.</li>
-              <li>When you have two independent experiments side by side, designate a ctrl lane for each group. A <b>Separate ctrl groups?</b> toggle will appear in the Plot Preview panel, letting you split each group into its own plot.</li>
+              <li>When you have two independent experiments side by side, designate a ctrl lane for each group. A <b>Show each series in its own plot</b> toggle will appear in the Plot Preview panel, letting you split each group into its own plot.</li>
               <li><b>Strip placement matters for detection quality.</b> If a strip is too tall (contains empty background above and below the actual band row), the detection algorithm may find a weaker signal peak or mis-estimate the baseline. Size each strip to fit snugly around the expected band height.</li>
               <li><b>Band boxes are shared per strip</b> — all boxes in a strip have the same width and height, determined by averaging the detected extents across all lanes. If one lane has a particularly wide or narrow band, it will pull the average. After detection, use the <b>W</b> and <b>H</b> inputs in the Band Detection panel to set a specific size, or drag a corner handle on any individual box (all boxes in the strip resize together).</li>
               <li><b>If autodetection places boxes in the wrong lanes</b> (e.g., shifted left or right), the most common cause is that some lanes contain very faint or absent bands and the x-position detection defaulted to interpolation. Click and drag any mis-placed box to the correct position.</li>
+              <li><b>Blank or empty lanes</b> (e.g. a no-treatment control that ran no protein, or an accidentally skipped well) are handled gracefully — the app interpolates their x-position from the nearest detected neighbors and places a band box there anyway. However, these interpolated positions may be slightly off, and the measured signal will be pure background noise. Always inspect boxes in blank lanes after detection. If a lane is truly empty and you do not want it in your quantitation or plots, click its ●/○ toggle in the lane list to deactivate it — it will be excluded from all measurements, tables, and plots while remaining in the lane list for reference.</li>
+              <li><b>Strip height is the single biggest factor in detection quality.</b> The detection algorithm measures pixel intensity row-by-row across the full strip height, subtracts a rolling baseline, and looks for the tallest peak. If the strip is too tall — encompassing empty blot space above and below the actual band migration zone — background noise rows dilute the signal profile and the peak becomes harder to distinguish from baseline. Make each strip snug: the top and bottom edges should sit just outside the expected band extent for that antibody across all lanes. A strip that is 20–30% taller than the band itself is ideal; anything more than twice the band height will begin to degrade detection reliability.</li>
               <li><b>Dose-response curves require concentration values.</b> The <b>Dose-response curves</b> option in the Plot Preview panel will have no effect unless each lane has a numeric concentration or time value entered. Once concentrations are set, the x-axis switches from "Lane" to the concentration unit and the curve fit and EC50 annotation appear automatically.</li>
             </ul>
 
             <p style={{ fontWeight: 600, color: '#7dd3fc', marginBottom: 4, marginTop: 24 }}>Version History</p>
             <div style={{ borderLeft: '2px solid #334155', paddingLeft: 16 }}>
+              <p style={{ margin: '0 0 4px 0', fontWeight: 600, color: '#e2e8f0' }}>v1.1 <span style={{ fontWeight: 400, color: '#64748b', fontSize: 12 }}>— March 2026</span></p>
+              <ul style={{ marginTop: 4, marginBottom: 12, paddingLeft: 20, color: '#94a3b8', fontSize: 12 }}>
+                <li>SVG export for all plots — fully editable in Illustrator, Affinity Designer, and Inkscape</li>
+                <li>PNG export scale selector (1× – 4×, default 3×) for high-resolution output</li>
+                <li>Fixed combined plot when multiple ctrl groups (series) are defined — groups now plotted as separate traces per antibody</li>
+                <li>Export Strip TIFFs — 16-bit cropped TIFF per antibody strip with optional invert</li>
+                <li>Improved automatic lane placement: boxes clamped within strip bounds; noise pre-filtered before peak selection</li>
+                <li>Expanded instructions: Levels editor, zoom control, axis overrides, SVG export, strip TIFFs, blank lane handling</li>
+                <li>Various robustness and code quality improvements</li>
+              </ul>
               <p style={{ margin: '0 0 4px 0', fontWeight: 600, color: '#e2e8f0' }}>v1.0 <span style={{ fontWeight: 400, color: '#64748b', fontSize: 12 }}>— March 2026</span></p>
               <ul style={{ marginTop: 4, marginBottom: 0, paddingLeft: 20, color: '#94a3b8', fontSize: 12 }}>
                 <li>Initial public release</li>
@@ -2398,7 +2643,7 @@ export default function App() {
                   <span>Dark bands on white background</span>
                 </label>
                 <div style={{ fontSize: 10, marginTop: 3, color: '#64748b', paddingLeft: 20, lineHeight: 1.4 }}>
-                  Quantitation only — does not affect display. Toggle this if you think the detection above is wrong.
+                  Toggle this if you think the detection above is wrong. It is for quantitation only and does not affect display.
                 </div>
               </div>
               <div style={{ marginBottom: 12 }}>
@@ -2426,7 +2671,33 @@ export default function App() {
                   <input type="checkbox" checked={invertDisplay} onChange={e => setInvertDisplay(e.target.checked)} />
                   <span>Invert display</span>
                 </label>
-                {stackImages.length <= 1 && (<>
+                <>
+                  {/* Levels */}
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
+                    <span style={{ fontSize: 11, fontWeight: 600, color: '#94a3b8' }}>Levels</span>
+                    <div style={{ display: 'flex', gap: 4 }}>
+                      <button onClick={() => { setLevelLo(autoLevels.lo); setLevelMid(Math.round((autoLevels.lo + autoLevels.hi) / 2)); setLevelHi(autoLevels.hi) }}
+                        style={{ ...btnSmall, fontSize: 10, padding: '1px 7px' }}>Auto</button>
+                      <button onClick={() => { setLevelLo(0); setLevelMid(128); setLevelHi(255) }}
+                        style={{ ...btnSmall, fontSize: 10, padding: '1px 7px' }}>Reset</button>
+                    </div>
+                  </div>
+                  <LevelsEditor histData={histData} lo={levelLo} mid={levelMid} hi={levelHi}
+                    onChange={(lo, mid, hi) => { setLevelLo(lo); setLevelMid(mid); setLevelHi(hi) }} />
+                  <div style={{ display: 'flex', gap: 6, marginTop: 4, marginBottom: 10 }}>
+                    {([
+                      ['Lo', levelLo, (v: number) => { const lo = Math.min(v, levelHi - 2); setLevelLo(lo); setLevelMid(Math.round(lo + (levelHi - lo) / 2)) }],
+                      ['Mid', levelMid, (v: number) => setLevelMid(Math.max(levelLo + 1, Math.min(levelHi - 1, v)))],
+                      ['Hi', levelHi, (v: number) => { const hi = Math.max(v, levelLo + 2); setLevelHi(hi); setLevelMid(Math.round(levelLo + (hi - levelLo) / 2)) }],
+                    ] as [string, number, (v: number) => void][]).map(([label, val, setter]) => (
+                      <div key={label} style={{ flex: 1, textAlign: 'center' }}>
+                        <div style={{ fontSize: 10, color: '#64748b', marginBottom: 2 }}>{label}</div>
+                        <input type="number" min={0} max={255} value={val}
+                          onChange={e => setter(Math.max(0, Math.min(255, Number(e.target.value))))}
+                          style={{ ...inputStyle, width: '100%', fontSize: 11, padding: '2px 4px', textAlign: 'center' }} />
+                      </div>
+                    ))}
+                  </div>
                   <Slider label="Brightness" value={brightness} min={20} max={300} onChange={setBrightness} />
                   <Slider label="Contrast" value={contrast} min={20} max={300} onChange={setContrast} />
                   <div style={{ display: 'flex', gap: 4, marginTop: 6 }}>
@@ -2435,14 +2706,13 @@ export default function App() {
                       style={{ ...btnSmall, flex: 1, background: viewOriginal ? '#0ea5e9' : undefined, color: viewOriginal ? '#fff' : undefined }}>
                       {viewOriginal ? 'A/B: off' : 'A/B compare'}
                     </button>
-                    <button onClick={() => { setBrightness(100); setContrast(100); setViewOriginal(false) }}
-                      style={{ ...btnSmall, flex: 1 }}>Reset</button>
+                    <button onClick={() => { setBrightness(100); setContrast(100); setLevelLo(0); setLevelMid(128); setLevelHi(255); setViewOriginal(false) }}
+                      style={{ ...btnSmall, flex: 1 }}>Reset all</button>
                   </div>
                   <div style={{ fontSize: 10, color: '#475569', marginTop: 4 }}>
-                    A/B compares your brightness/contrast edits — invert stays on.
-                    Reset returns to original brightness &amp; contrast.
+                    Drag histogram handles or type values. A/B compares all display edits against the raw image.
                   </div>
-                </>)}
+                </>
                 <div style={{ borderTop: '1px solid #1e293b', marginTop: 10, paddingTop: 10 }}>
                   <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, cursor: 'pointer' }}>
                     <input type="checkbox" checked={showSaturation} onChange={e => setShowSaturation(e.target.checked)} />
@@ -2835,16 +3105,50 @@ export default function App() {
               </div>
             )}
             {imgSrc ? (
-              <canvas ref={canvasRef} width={canvasDisplayW} height={canvasDisplayH}
-                style={{ display: 'block', maxWidth: '100%', border: '1px solid #334155', borderRadius: 6, cursor: canvasCursor }}
-                onMouseDown={onMouseDown} />
+              <div>
+                <canvas ref={canvasRef} width={canvasDisplayW} height={canvasDisplayH}
+                  style={{ display: 'block', maxWidth: '100%', border: '1px solid #334155', borderRadius: 6, cursor: canvasCursor }}
+                  onMouseDown={onMouseDown} />
+                {/* Zoom control — below canvas, left-aligned */}
+                <div style={{ display: 'flex', alignItems: 'center', gap: 1, marginTop: 4 }}>
+                  <span style={{ fontSize: 10, color: '#64748b', marginRight: 4 }}>Zoom</span>
+                  <button
+                    onClick={() => setZoomPct(z => Math.max(10, Math.round((z - 10) / 5) * 5))}
+                    style={{ width: 18, height: 18, lineHeight: '16px', textAlign: 'center', fontSize: 13, fontWeight: 700,
+                      background: '#1e293b', border: '1px solid #334155', color: '#94a3b8', cursor: 'pointer', padding: 0, borderRadius: 3 }}>
+                    −
+                  </button>
+                  <input
+                    type="number" min={10} max={100} value={zoomPct}
+                    onChange={e => setZoomPct(Math.max(10, Math.min(100, Number(e.target.value))))}
+                    style={{ width: 36, fontSize: 11, textAlign: 'center', background: '#1e293b', border: '1px solid #334155',
+                      borderRadius: 3, color: '#e2e8f0', outline: 'none', padding: '1px 2px', MozAppearance: 'textfield' } as React.CSSProperties} />
+                  <span style={{ fontSize: 10, color: '#64748b' }}>%</span>
+                  <button
+                    onClick={() => setZoomPct(z => Math.min(100, Math.round((z + 10) / 5) * 5))}
+                    style={{ width: 18, height: 18, lineHeight: '16px', textAlign: 'center', fontSize: 13, fontWeight: 700,
+                      background: '#1e293b', border: '1px solid #334155', color: '#94a3b8', cursor: 'pointer', padding: 0, borderRadius: 3 }}>
+                    +
+                  </button>
+                </div>
+              </div>
             ) : (
               <div style={{ height: 400, border: '1px dashed #334155', borderRadius: 8, display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#475569', fontSize: 14 }}>
                 Upload an image to begin
               </div>
             )}
           </div>
+          {allApproved && strips.length > 0 && activeLanes.length > 0 && (
+            <div style={{ textAlign: 'right', padding: '6px 0 0' }}>
+              <button
+                onClick={() => tablesRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })}
+                style={{ fontSize: 10, padding: '2px 10px', background: '#1e293b', color: '#38bdf8', border: '1px solid #334155', borderRadius: 4, cursor: 'pointer' }}>
+                ↓ Data tables & strip exports
+              </button>
+            </div>
+          )}
           {allApproved && strips.length > 0 && activeLanes.length > 0 && (<>
+            <div ref={tablesRef} />
             <DataTable strips={strips} activeLanes={activeLanes} quantResults={quantResults} imgFileName={imgFileName} />
             <SimpleTable strips={strips} activeLanes={activeLanes} quantResults={quantResults} imgFileName={imgFileName} />
             {stackQuantResults !== null && stripSelection.size > 0 && (() => {
@@ -2934,6 +3238,45 @@ export default function App() {
                 </div>
               )
             })()}
+            <div style={{ marginTop: 16, padding: '10px 14px', background: '#1e293b', borderRadius: 8, border: '1px solid #334155' }}>
+              <span style={{ fontSize: 12, fontWeight: 600, color: '#7dd3fc' }}>Export Strip TIFFs</span>
+              <div style={{ fontSize: 11, color: '#64748b', marginTop: 2, marginBottom: 6 }}>
+                {stackImages.length > 1
+                  ? `One TIFF per strip · uses assigned stack image · 16-bit · original pixel values · no overlays`
+                  : `One TIFF per strip · 16-bit · original pixel values · no overlays`}
+              </div>
+              <div style={{ fontSize: 11, color: '#94a3b8', marginBottom: 8, lineHeight: 1.5 }}>
+                TIFFs are exported as raw pixel values from the original image. If your image has bright bands on a dark background (e.g. fluorescence), tick the box below to invert — giving the dark-bands-on-white appearance of a traditional western blot.
+              </div>
+              <label style={{ display: 'flex', alignItems: 'center', gap: 7, fontSize: 11, cursor: 'pointer', marginBottom: 8 }}>
+                <input type="checkbox" checked={exportInverted} onChange={e => setExportInverted(e.target.checked)} />
+                <span style={{ color: exportInverted ? '#7dd3fc' : '#94a3b8' }}>Export inverted (dark bands on white background)</span>
+              </label>
+              {zipFilenameEditing !== null ? (
+                <div style={{ display: 'flex', gap: 4, alignItems: 'center' }}>
+                  <input value={zipFilenameEditing} onChange={e => setZipFilenameEditing(e.target.value)} autoFocus
+                    onKeyDown={e => {
+                      if (e.key === 'Enter') { exportStripTIFFs(zipFilenameEditing); setZipFilenameEditing(null) }
+                      if (e.key === 'Escape') setZipFilenameEditing(null)
+                    }}
+                    style={{ flex: 1, fontSize: 11, padding: '2px 6px', background: '#0f172a', color: '#e2e8f0', border: '1px solid #475569', borderRadius: 4 }} />
+                  <span style={{ fontSize: 10, color: '#64748b', flexShrink: 0 }}>.zip</span>
+                  <button onClick={() => { exportStripTIFFs(zipFilenameEditing); setZipFilenameEditing(null) }}
+                    style={{ fontSize: 10, padding: '2px 8px', background: '#0ea5e9', color: '#fff', border: 'none', borderRadius: 3, cursor: 'pointer', flexShrink: 0 }}>
+                    Download
+                  </button>
+                  <button onClick={() => setZipFilenameEditing(null)}
+                    style={{ fontSize: 10, padding: '2px 6px', background: '#334155', color: '#94a3b8', border: 'none', borderRadius: 3, cursor: 'pointer' }}>
+                    ✕
+                  </button>
+                </div>
+              ) : (
+                <button onClick={() => setZipFilenameEditing(sanitizeFilename(imgFileName || 'blot') + '_strips')}
+                  style={{ padding: '5px 14px', background: '#0c4a6e', color: '#7dd3fc', border: '1px solid #0ea5e9', borderRadius: 6, cursor: 'pointer', fontSize: 12, fontWeight: 600 }}>
+                  Download ZIP
+                </button>
+              )}
+            </div>
           </>)}
         </div>
 
@@ -2989,10 +3332,15 @@ export default function App() {
               Overlap plots?
             </label>
             {activeLanes.filter(l => l.isNormRef).length > 1 && (
-              <label style={{ display: 'flex', alignItems: 'center', gap: 7, fontSize: 12, cursor: 'pointer' }}>
-                <input type="checkbox" checked={!overlapGroups} onChange={e => setOverlapGroups(!e.target.checked)} />
-                Separate ctrl groups?
-              </label>
+              <div>
+                <label style={{ display: 'flex', alignItems: 'center', gap: 7, fontSize: 12, cursor: 'pointer' }}>
+                  <input type="checkbox" checked={!overlapGroups} onChange={e => setOverlapGroups(!e.target.checked)} />
+                  Show each series in its own plot
+                </label>
+                <div style={{ fontSize: 10, color: '#475569', marginTop: 2, marginLeft: 19 }}>
+                  Unchecked: all series overlaid on one plot per antibody
+                </div>
+              </div>
             )}
           </div>
 
@@ -3009,6 +3357,7 @@ export default function App() {
                     fitType={fitType}
                     width={plotsExpanded ? 470 : 282}
                     connectLines={connectLines}
+                    seriesList={seriesList}
                   />
                 ) : (
                   <CombinedBarPlot
@@ -3689,7 +4038,7 @@ function CombinedBarPlot({ strips, activeLanes, quantResults, width }: {
 
 // ─── Combined (overlap) plot ──────────────────────────────────────────────────
 
-function CombinedPlot({ strips, activeLanes, quantResults, showDoseResponse, fitType, width, connectLines }: {
+function CombinedPlot({ strips, activeLanes, quantResults, showDoseResponse, fitType, width, connectLines, seriesList }: {
   strips: Strip[]
   activeLanes: Lane[]
   quantResults: Map<string, QuantResult>
@@ -3697,6 +4046,7 @@ function CombinedPlot({ strips, activeLanes, quantResults, showDoseResponse, fit
   fitType: FitType
   width: number
   connectLines: boolean
+  seriesList: Series[]
 }) {
   const divRef = useRef<HTMLDivElement>(null)
   useEffect(() => {
@@ -3711,55 +4061,106 @@ function CombinedPlot({ strips, activeLanes, quantResults, showDoseResponse, fit
     const shapes: Partial<Plotly.Shape>[] = []
     const annotations: Partial<Plotly.Annotations>[] = []
 
-    strips.forEach((strip, si) => {
+    // Build ctrl groups from activeLanes (same logic as PlotStrip)
+    type G = { laneIdxs: number[]; ctrlIdx: number | null; label: string }
+    const ctrlLanesList = activeLanes.filter(l => l.isNormRef)
+    const numGroups = Math.max(1, ctrlLanesList.length)
+    const effGroups: G[] = []
+    for (let g = 1; g <= numGroups; g++) {
+      const ctrlForGroup = ctrlLanesList[g - 1]
+      const laneIdxs: number[] = []
+      let ctrlIdx: number | null = null
+      activeLanes.forEach((lane, i) => {
+        const belongs = lane.isNormRef
+          ? lane.id === ctrlForGroup?.id
+          : (lane.normGroup ?? 1) === g
+        if (belongs) { laneIdxs.push(i); if (lane.isNormRef) ctrlIdx = laneIdxs.length - 1 }
+      })
+      if (laneIdxs.length > 0) effGroups.push({ laneIdxs, ctrlIdx, label: ctrlForGroup?.label || `Group ${g}` })
+    }
+    const multiSeries = effGroups.length > 1
+
+    let annotIdx = 0
+    strips.forEach((strip) => {
       const qr = quantResults.get(strip.id); if (!qr) return
-      const ys = qr.signals
+      const signals = qr.signals
 
-      const plotXs = activeLanes.map((l, i) => {
-        if (!hasConc) return i + 1
-        const c = l.concentration ?? 0
-        return (useLog && c === 0) ? pseudoZeroX : c
-      })
-      const fitXs: number[] = []
-      const fitYs: number[] = []
-      activeLanes.forEach((l, i) => {
-        const c = l.concentration ?? 0
-        if (c > 0) { fitXs.push(c); fitYs.push(ys[i] ?? 0) }
-      })
+      effGroups.forEach((g, gi) => {
+        const symbol = SERIES_SYMBOLS[gi % SERIES_SYMBOLS.length]
+        const refSignal = g.ctrlIdx !== null ? (signals[g.laneIdxs[g.ctrlIdx]] ?? 1) : null
 
-      const traceMode = strip.isNegCtrl ? 'lines+markers' : (connectLines ? 'lines+markers' : 'markers')
-      const traceLine = strip.isNegCtrl ? { color: strip.color, width: 1.5, dash: 'dot' as const } : (connectLines ? { color: strip.color, width: 1.5 } : undefined)
-      traces.push({ x: plotXs, y: ys, mode: traceMode, type: 'scatter', name: strip.name, marker: { color: strip.color, size: 8 }, line: traceLine } as Plotly.Data)
+        const plotXs: number[] = []
+        const plotYs: number[] = []
+        const fitXs: number[] = []
+        const fitYs: number[] = []
 
-      if (!strip.isNegCtrl && showDoseResponse && hasConc && hasPosConc && fitXs.length >= 2) {
-        const result = computeFit(fitXs, fitYs, fitType, useLog ? pseudoZeroX : undefined)
-        if (result) {
-          traces.push({
-            x: result.fxs, y: result.fys, mode: 'lines', type: 'scatter',
-            showlegend: false,
-            line: { color: strip.color, width: 2, dash: 'dot' }
-          } as Plotly.Data)
-          const dataXMin = Math.min(...fitXs), dataXMax = Math.max(...fitXs)
-          if (result.ec50Val !== null &&
-              result.ec50Val >= dataXMin / 100 && result.ec50Val <= dataXMax * 100) {
-            const ec50X = useLog ? Math.log10(result.ec50Val) : result.ec50Val
-            shapes.push({ type: 'line', x0: ec50X, x1: ec50X, y0: 0, y1: 1, yref: 'paper', line: { color: strip.color + '88', width: 1, dash: 'dash' } } as Partial<Plotly.Shape>)
-            annotations.push({
-              x: ec50X, y: 0.97 - si * 0.1, yref: 'paper', xanchor: 'left',
-              text: unit ? `${strip.name} EC50 = ${fmtEC50(result.ec50Val)} ${unit}` : `${strip.name} EC50 = ${fmtEC50(result.ec50Val)}`,
-              showarrow: false, font: { size: 8, color: strip.color },
-              bgcolor: 'rgba(15,23,42,0.85)', bordercolor: strip.color, borderwidth: 1, borderpad: 2,
-            } as Partial<Plotly.Annotations>)
+        g.laneIdxs.forEach(globalIdx => {
+          const lane = activeLanes[globalIdx]
+          const rawConc = lane.concentration ?? 0
+          const rawY = signals[globalIdx] ?? 0
+          const y = (refSignal && refSignal > 0) ? rawY / refSignal : rawY
+          if (hasConc) {
+            plotXs.push(useLog && rawConc === 0 ? pseudoZeroX : rawConc)
+            if (rawConc > 0) { fitXs.push(rawConc); fitYs.push(y) }
+          } else {
+            plotXs.push(globalIdx + 1)
+          }
+          plotYs.push(y)
+        })
+
+        const groupLabel = seriesList[gi]?.name || g.label
+        const traceName = multiSeries ? `${strip.name}: ${groupLabel}` : strip.name
+        const traceMode = strip.isNegCtrl ? 'lines+markers' : (connectLines ? 'lines+markers' : 'markers')
+        const traceLine = strip.isNegCtrl
+          ? { color: strip.color, width: 1.5, dash: 'dot' as const }
+          : (connectLines ? { color: strip.color, width: 1.5 } : undefined)
+
+        traces.push({
+          x: plotXs, y: plotYs, mode: traceMode, type: 'scatter',
+          name: traceName,
+          marker: { color: strip.color, size: 8, symbol },
+          line: traceLine,
+        } as Plotly.Data)
+
+        if (!strip.isNegCtrl && showDoseResponse && hasConc && hasPosConc && fitXs.length >= 2) {
+          const result = computeFit(fitXs, fitYs, fitType, useLog ? pseudoZeroX : undefined)
+          if (result) {
+            traces.push({
+              x: result.fxs, y: result.fys, mode: 'lines', type: 'scatter',
+              showlegend: false,
+              line: { color: strip.color, width: 2, dash: 'dot' }
+            } as Plotly.Data)
+            const dataXMin = Math.min(...fitXs), dataXMax = Math.max(...fitXs)
+            if (result.ec50Val !== null &&
+                result.ec50Val >= dataXMin / 100 && result.ec50Val <= dataXMax * 100) {
+              const ec50X = useLog ? Math.log10(result.ec50Val) : result.ec50Val
+              shapes.push({ type: 'line', x0: ec50X, x1: ec50X, y0: 0, y1: 1, yref: 'paper', line: { color: strip.color + '88', width: 1, dash: 'dash' } } as Partial<Plotly.Shape>)
+              annotations.push({
+                x: ec50X, y: 0.97 - annotIdx * 0.1, yref: 'paper', xanchor: 'left',
+                text: unit ? `${traceName} EC50 = ${fmtEC50(result.ec50Val)} ${unit}` : `${traceName} EC50 = ${fmtEC50(result.ec50Val)}`,
+                showarrow: false, font: { size: 8, color: strip.color },
+                bgcolor: 'rgba(15,23,42,0.85)', bordercolor: strip.color, borderwidth: 1, borderpad: 2,
+              } as Partial<Plotly.Annotations>)
+              annotIdx++
+            }
           }
         }
-      }
+      })
     })
 
-    // Auto y range from all plotted y values
-    const allPlotYs = strips.flatMap(strip => {
-      const qr = quantResults.get(strip.id); if (!qr) return []
-      return activeLanes.map((l, i) => qr.signals[i] ?? 0)
-    }).filter(y => isFinite(y))
+    // Auto y range — account for per-group normalization
+    const allPlotYs: number[] = []
+    strips.forEach(strip => {
+      const qr = quantResults.get(strip.id); if (!qr) return
+      effGroups.forEach(g => {
+        const refSignal = g.ctrlIdx !== null ? (qr.signals[g.laneIdxs[g.ctrlIdx]] ?? 1) : null
+        g.laneIdxs.forEach(i => {
+          const rawY = qr.signals[i] ?? 0
+          const y = (refSignal && refSignal > 0) ? rawY / refSignal : rawY
+          if (isFinite(y)) allPlotYs.push(y)
+        })
+      })
+    })
     const dataYMax = allPlotYs.length > 0 ? Math.max(...allPlotYs) : 1
     const effectiveYMax = Math.max(dataYMax * 1.15, 1.0)
 
@@ -3772,18 +4173,22 @@ function CombinedPlot({ strips, activeLanes, quantResults, showDoseResponse, fit
       xRangeCombined = [Math.log10(xDataMin) - 0.2, Math.log10(xDataMax) + 0.3]
     }
 
+    const legendBelow = multiSeries || strips.length > 2
     Plotly.react(divRef.current, traces, {
-      width, height: 250,
+      width, height: legendBelow ? 280 : 250,
       paper_bgcolor: '#1e293b', plot_bgcolor: '#1e293b', font: { color: '#e2e8f0', size: 10 },
-      margin: { t: 28, r: 8, b: 44, l: 52 },
+      margin: { t: 28, r: 8, b: legendBelow ? 80 : 44, l: 52 },
       title: { text: 'Combined', font: { size: 12, color: '#e2e8f0' } },
       xaxis: { title: hasConc ? (unit || 'value') : 'Lane', type: useLog ? 'log' : 'linear', gridcolor: '#334155', color: '#94a3b8', range: xRangeCombined },
-      yaxis: { title: 'Signal', range: [0, effectiveYMax], gridcolor: '#334155', color: '#94a3b8' },
-      showlegend: true, legend: { font: { size: 9 } },
+      yaxis: { title: 'Signal / Control', range: [0, effectiveYMax], gridcolor: '#334155', color: '#94a3b8' },
+      showlegend: true,
+      legend: legendBelow
+        ? { orientation: 'h', x: 0.5, xanchor: 'center', y: -0.28, yanchor: 'top', font: { size: 9 }, itemwidth: 18 }
+        : { font: { size: 9 } },
       shapes: shapes as Plotly.Shape[],
       annotations: annotations as Plotly.Annotations[],
     }, { responsive: false, modeBarButtonsToRemove: ['toImage'] as any })
-  }, [strips, activeLanes, quantResults, showDoseResponse, fitType, width, connectLines])
+  }, [strips, activeLanes, quantResults, showDoseResponse, fitType, width, connectLines, seriesList])
 
   const comboTitle = `combo_${strips.map(s => s.name).join('_')}`
   return (<>
@@ -3792,38 +4197,184 @@ function CombinedPlot({ strips, activeLanes, quantResults, showDoseResponse, fit
   </>)
 }
 
+// ─── Levels editor (histogram + draggable Lo / Mid / Hi markers) ─────────────
+
+function LevelsEditor({
+  histData, lo, mid, hi, onChange,
+}: {
+  histData: number[] | null
+  lo: number; mid: number; hi: number
+  onChange: (lo: number, mid: number, hi: number) => void
+}) {
+  const cvRef = useRef<HTMLCanvasElement>(null)
+  const dragging = useRef<'lo' | 'mid' | 'hi' | null>(null)
+
+  useEffect(() => {
+    const canvas = cvRef.current
+    if (!canvas) return
+    const W = canvas.width, H = canvas.height - 10  // reserve 10px for handles at bottom
+    const ctx = canvas.getContext('2d')!
+    ctx.clearRect(0, 0, canvas.width, canvas.height)
+    ctx.fillStyle = '#0f172a'
+    ctx.fillRect(0, 0, canvas.width, canvas.height)
+    if (histData) {
+      const maxCount = Math.max(...histData, 1)
+      const barW = canvas.width / 256
+      for (let i = 0; i < 256; i++) {
+        const barH = Math.round((Math.log1p(histData[i]) / Math.log1p(maxCount)) * H)
+        ctx.fillStyle = '#334155'
+        ctx.fillRect(i * barW, H - barH, Math.max(1, barW), barH)
+      }
+    }
+    const W2 = canvas.width
+    const lx = Math.round(lo / 255 * (W2 - 1))
+    const hx = Math.round(hi / 255 * (W2 - 1))
+    const mx = Math.round(lx + ((mid - lo) / (hi - lo || 1)) * (hx - lx))
+    const drawMarker = (x: number, color: string, fillColor: string) => {
+      ctx.strokeStyle = color; ctx.lineWidth = 1.5
+      ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, H); ctx.stroke()
+      ctx.fillStyle = fillColor; ctx.strokeStyle = color; ctx.lineWidth = 1
+      ctx.beginPath()
+      ctx.moveTo(x - 5, canvas.height); ctx.lineTo(x + 5, canvas.height)
+      ctx.lineTo(x, H + 2); ctx.closePath()
+      ctx.fill(); ctx.stroke()
+    }
+    drawMarker(lx, '#94a3b8', '#1e293b')   // Lo — dark
+    drawMarker(hx, '#e2e8f0', '#e2e8f0')   // Hi — white
+    drawMarker(mx, '#38bdf8', '#0f172a')   // Mid — cyan
+  }, [histData, lo, mid, hi])
+
+  const valFromClientX = (clientX: number) => {
+    const r = cvRef.current!.getBoundingClientRect()
+    return Math.max(0, Math.min(255, Math.round((clientX - r.left) / r.width * 255)))
+  }
+
+  const onMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    const v = valFromClientX(e.clientX)
+    const r = cvRef.current!.getBoundingClientRect()
+    const lx = lo / 255 * r.width
+    const hx = hi / 255 * r.width
+    const mx = lx + ((mid - lo) / (hi - lo || 1)) * (hx - lx)
+    const clientX = e.clientX - r.left
+    const dLo = Math.abs(clientX - lx)
+    const dHi = Math.abs(clientX - hx)
+    const dMid = Math.abs(clientX - mx)
+    void v
+    if (dLo <= dHi && dLo <= dMid) dragging.current = 'lo'
+    else if (dHi <= dMid) dragging.current = 'hi'
+    else dragging.current = 'mid'
+    e.preventDefault()
+  }
+
+  const onMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    if (!dragging.current) return
+    const v = valFromClientX(e.clientX)
+    if (dragging.current === 'lo') {
+      const newLo = Math.min(v, hi - 2)
+      onChange(newLo, Math.round(newLo + (hi - newLo) / 2), hi)
+    } else if (dragging.current === 'hi') {
+      const newHi = Math.max(v, lo + 2)
+      onChange(lo, Math.round(lo + (newHi - lo) / 2), newHi)
+    } else {
+      onChange(lo, Math.max(lo + 1, Math.min(hi - 1, v)), hi)
+    }
+  }
+
+  const onEnd = () => { dragging.current = null }
+
+  return (
+    <canvas ref={cvRef} width={220} height={64}
+      style={{ display: 'block', width: '100%', borderRadius: 4, cursor: 'ew-resize', border: '1px solid #1e293b' }}
+      onMouseDown={onMouseDown} onMouseMove={onMouseMove} onMouseUp={onEnd} onMouseLeave={onEnd}
+    />
+  )
+}
+
 // ─── Export PNG button (reused by all plot components) ────────────────────────
 
+// Use Plotly's own toImage() to generate a complete SVG string (preserving all
+// backgrounds, layout, and colors), then post-process for editability:
+//   - Strip clipPath defs and clip-path attributes so individual paths are selectable
+//   - Replace "Open Sans" (not installed everywhere) with Arial
+// Use Plotly's own toImage() for a complete, correct SVG, then post-process
+// via string replacement (no DOMParser/XMLSerializer round-trip, which can drop
+// text nodes and xlink namespaces used by Plotly for axis titles and legends).
+async function downloadCleanSVG(divEl: HTMLDivElement, filename: string, scale = 3) {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const dataUrl: string = await (Plotly as any).toImage(divEl, { format: 'svg', scale })
+  let svg = decodeURIComponent(dataUrl.replace(/^data:image\/svg\+xml,/, ''))
+
+  // Remove clip-path attributes so every path is individually selectable in AI
+  svg = svg.replace(/\s+clip-path="url\(#[^)]+\)"/g, '')
+  // Remove clipPath definitions (no longer referenced)
+  svg = svg.replace(/<clipPath\b[^>]*>[\s\S]*?<\/clipPath>/g, '')
+  // Replace Open Sans with Arial to suppress font-not-found warnings in AI
+  svg = svg.replace(/Open Sans/gi, 'Arial')
+
+  const blob = new Blob([svg], { type: 'image/svg+xml' })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = filename + '.svg'
+  a.click()
+  URL.revokeObjectURL(url)
+}
+
 function ExportPNG({ divRef, defaultTitle }: { divRef: React.RefObject<HTMLDivElement | null>; defaultTitle: string }) {
-  const [title, setTitle] = useState<string | null>(null)
-  if (title !== null) {
-    const doDownload = () => {
-      if (!divRef.current) return
+  const [mode, setMode] = useState<'png' | 'svg' | null>(null)
+  const [title, setTitle] = useState('')
+  const [scale, setScale] = useState(3)
+
+  const open = (fmt: 'png' | 'svg') => { setMode(fmt); setTitle(defaultTitle) }
+  const close = () => setMode(null)
+
+  const doDownload = async () => {
+    if (!divRef.current || !mode) return
+    const filename = title.trim() || defaultTitle
+    if (mode === 'png') {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      ;(Plotly as any).downloadImage(divRef.current, { format: 'png', filename: title || defaultTitle })
-      setTitle(null)
+      ;(Plotly as any).downloadImage(divRef.current, { format: 'png', filename, scale })
+    } else {
+      await downloadCleanSVG(divRef.current, filename, scale)
     }
+    close()
+  }
+
+  if (mode !== null) {
     return (
-      <div style={{ display: 'flex', gap: 4, alignItems: 'center', padding: '3px 4px' }}>
+      <div style={{ display: 'flex', gap: 4, alignItems: 'center', padding: '3px 4px', flexWrap: 'wrap' }}>
         <input value={title} onChange={e => setTitle(e.target.value)} autoFocus
-          onKeyDown={e => { if (e.key === 'Enter') doDownload(); if (e.key === 'Escape') setTitle(null) }}
-          style={{ flex: 1, fontSize: 11, padding: '2px 6px', background: '#0f172a', color: '#e2e8f0', border: '1px solid #475569', borderRadius: 4 }} />
+          onKeyDown={e => { if (e.key === 'Enter') doDownload(); if (e.key === 'Escape') close() }}
+          style={{ flex: 1, minWidth: 80, fontSize: 11, padding: '2px 6px', background: '#0f172a', color: '#e2e8f0', border: '1px solid #475569', borderRadius: 4 }} />
+        <span style={{ fontSize: 10, color: '#64748b', flexShrink: 0 }}>.{mode}</span>
+        <select value={scale} onChange={e => setScale(Number(e.target.value))}
+          style={{ fontSize: 10, padding: '2px 4px', background: '#1e293b', color: '#94a3b8', border: '1px solid #334155', borderRadius: 3, cursor: 'pointer' }}>
+          <option value={1}>1×</option>
+          <option value={2}>2×</option>
+          <option value={3}>3×</option>
+          <option value={4}>4×</option>
+        </select>
         <button onClick={doDownload}
-          style={{ fontSize: 10, padding: '2px 8px', background: '#0ea5e9', color: '#fff', border: 'none', borderRadius: 3, cursor: 'pointer' }}>
+          style={{ fontSize: 10, padding: '2px 8px', background: '#0ea5e9', color: '#fff', border: 'none', borderRadius: 3, cursor: 'pointer', flexShrink: 0 }}>
           Download
         </button>
-        <button onClick={() => setTitle(null)}
+        <button onClick={close}
           style={{ fontSize: 10, padding: '2px 6px', background: '#334155', color: '#94a3b8', border: 'none', borderRadius: 3, cursor: 'pointer' }}>
           ✕
         </button>
       </div>
     )
   }
+
   return (
-    <div style={{ textAlign: 'right', padding: '1px 4px' }}>
-      <button onClick={() => setTitle(defaultTitle)}
+    <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 4, padding: '1px 4px' }}>
+      <button onClick={() => open('png')}
         style={{ fontSize: 10, padding: '2px 8px', background: '#1e293b', color: '#64748b', border: '1px solid #334155', borderRadius: 3, cursor: 'pointer' }}>
         Export PNG
+      </button>
+      <button onClick={() => open('svg')}
+        style={{ fontSize: 10, padding: '2px 8px', background: '#1e293b', color: '#64748b', border: '1px solid #334155', borderRadius: 3, cursor: 'pointer' }}>
+        Export SVG
       </button>
     </div>
   )
