@@ -2485,7 +2485,12 @@ export default function App() {
             <p style={{ marginTop: 0 }}>Switch to the <b>Plot Preview</b> panel on the right. Choose between <b>Scatter</b> (normalized signal vs. concentration/time) and <b>Bar</b> (signal per lane). In Scatter mode, additional options appear: <b>Connect points with lines</b> draws lines between data points; <b>Dose-response curves (semilog + EC50)</b> fits a curve to each strip and annotates the EC50. Use <b>Overlap plots?</b> to overlay multiple antibody strips on a single combined plot. If two or more ctrl lanes are defined, a <b>Show each series in its own plot</b> option appears — this splits each series into its own plot per antibody.</p>
             <p>Each plot has <b>Axis overrides</b> inputs below it (Y min/max/ticks and X min/max/ticks). Leave them blank to let the app scale axes automatically. Enter a value to fix that axis limit or tick count — useful when you want consistent axis ranges across multiple antibody plots for comparison. Changes take effect immediately without re-running detection.</p>
             <p>Export individual plots using the buttons below each plot. <b>Export PNG</b> exports a raster image — use the scale selector (1× – 4×, default 3×) to control resolution; 3× gives a high-resolution image suitable for most uses. <b>Export SVG</b> exports a fully editable vector file that opens in Adobe Illustrator, Affinity Designer, or Inkscape — all lines, markers, axes, and text are individually selectable objects. The SVG also uses the same scale selector to set the coordinate space size. Both formats ask you to confirm a filename before downloading.</p>
-            <p>Below the plots, use the <b>Export CSV</b> buttons to download quantitation data as spreadsheet-ready files. Two tables are available: the full detailed table (raw totals, background, and final signal per lane) and a simplified normalized-signal table. If you are working with an image stack and have assigned source images to strips via the <b>Curated Strip Export</b> panel, a separate <b>Export CSV</b> button appears in that section — the exported file includes a <b>Source Image</b> column identifying which exposure each measurement came from.</p>
+            <p>Below the plots, two quantitation tables are available: a full detailed table (raw totals, background-subtracted values, and final normalized signal per lane) and a simplified normalized-signal table. Each table has two export buttons:</p>
+            <ul style={{ marginTop: 0, paddingLeft: 20 }}>
+              <li><b>Export Wide CSV</b> — a standard spreadsheet table with one row per antibody (or per antibody × metric in the detailed table). Column headers are the lane label combined with the concentration and unit (e.g. <em>FBP 0 uM</em>, <em>FBP 1 uM</em>, …), or just the label if no concentration is set, or <em>Lane N</em> as a fallback. This format is easy to read and edit in Excel.</li>
+              <li><b>Export Tidy CSV</b> — a long-format table with one row per antibody × lane observation. Each piece of metadata (lane number, label, concentration, unit) is a separate column, and the measured value is in the final column. This format is preferred for downstream analysis in Python, R, or AI-assisted data processing, since every row is self-describing and column names are fixed regardless of the number of lanes.</li>
+            </ul>
+            <p>If you are working with an image stack and have assigned source images to strips via the <b>Curated Strip Export</b> panel, a third pair of <b>Export Wide CSV</b> / <b>Export Tidy CSV</b> buttons appears in that section. The exported files include a <b>Source Image</b> column identifying which exposure each strip's measurement came from. When clicking any Export button, you will be prompted to confirm the filename before downloading — the format (Wide or Tidy) is appended to the filename automatically (e.g. <em>image_quantitated_bands_wide.csv</em>).</p>
             <p style={{ color: '#94a3b8' }}><b>Note:</b> The plots in this app are for data preview only. They are intended to help you verify your quantitation and explore your results — not to produce figures for publication. For publication-quality figures, export your data as CSV and re-plot in GraphPad Prism, Python, R, or your preferred tool.</p>
 
             <p style={{ fontWeight: 600, color: '#7dd3fc', marginBottom: 4, marginTop: 20 }}>Export Strip TIFFs</p>
@@ -2518,7 +2523,8 @@ export default function App() {
                 <li>Fixed combined plot when multiple ctrl groups (series) are defined — groups now plotted as separate traces per antibody</li>
                 <li>Export Strip TIFFs — 16-bit cropped TIFF per antibody strip with optional invert</li>
                 <li>Improved automatic lane placement: boxes clamped within strip bounds; noise pre-filtered before peak selection</li>
-                <li>Expanded instructions: Levels editor, zoom control, axis overrides, SVG export, strip TIFFs, blank lane handling</li>
+                <li>CSV export redesigned: two buttons per table (Export Wide CSV / Export Tidy CSV); Wide format uses label + concentration as column headers; Tidy format outputs one row per antibody × lane with all metadata as separate columns</li>
+                <li>Expanded instructions: Levels editor, zoom control, axis overrides, SVG export, strip TIFFs, blank lane handling, CSV formats</li>
                 <li>Various robustness and code quality improvements</li>
               </ul>
               <p style={{ margin: '0 0 4px 0', fontWeight: 600, color: '#e2e8f0' }}>v1.0 <span style={{ fontWeight: 400, color: '#64748b', fontSize: 12 }}>— March 2026</span></p>
@@ -3172,17 +3178,44 @@ export default function App() {
                     </span>
                     <ExportCSV
                       defaultFilename={`${baseFileName}_curated_stack`}
-                      buildRows={() => {
-                        const laneHeaders = activeLanes.map((l, i) => {
-                          const lbl = l.label ? `Lane ${i + 1} / ${l.label}` : `Lane ${i + 1}`
-                          return l.concentration !== null ? `${lbl} (${l.concentration} ${l.unit})` : lbl
-                        })
-                        const rows: string[][] = [['Source Image', 'Antibody', 'Metric', 'Background', ...laneHeaders]]
+                      buildRowsWide={() => {
+                        const laneUnit = (l: Lane) => l.unit === 'custom' ? l.customUnit : l.unit
+                        const laneColHeader = (l: Lane, i: number) => {
+                          const u = laneUnit(l)
+                          const concStr = l.concentration !== null
+                            ? (u === 'unit' || u === 'none' ? String(l.concentration) : `${l.concentration} ${u}`)
+                            : null
+                          if (l.label && concStr) return `${l.label} ${concStr}`
+                          return l.label || concStr || `Lane ${i + 1}`
+                        }
+                        const rows: string[][] = [['Source Image', 'Antibody', 'Metric', 'Background', ...activeLanes.map(laneColHeader)]]
                         const fmt = (n: number) => Number.isFinite(n) ? n.toFixed(3) : ''
                         for (const { strip, si, qr } of curatedItems) {
                           rows.push([si.fileName, strip.name, 'Raw Total', fmt(qr.bgTotal), ...qr.rawTotals.map(fmt)])
                           rows.push([si.fileName, strip.name, 'BG Subtracted', fmt(qr.bgTotal), ...qr.bgSubValues.map(fmt)])
                           rows.push([si.fileName, strip.name, 'Normalized', '', ...qr.signals.map(fmt)])
+                        }
+                        return rows
+                      }}
+                      buildRowsTidy={() => {
+                        const laneUnit = (l: Lane) => l.unit === 'custom' ? l.customUnit : l.unit
+                        const rows: string[][] = [['Source Image', 'Antibody', 'Lane', 'Label', 'Concentration', 'Unit', 'Background', 'Raw total intensity', 'After background sub', 'Signal (normalized)']]
+                        for (const { strip, si, qr } of curatedItems) {
+                          const bg = qr.bgTotal > 0 ? qr.bgTotal.toFixed(0) : ''
+                          activeLanes.forEach((lane, i) => {
+                            rows.push([
+                              si.fileName,
+                              strip.name,
+                              String(i + 1),
+                              lane.label,
+                              lane.concentration !== null ? String(lane.concentration) : '',
+                              laneUnit(lane),
+                              bg,
+                              qr.rawTotals[i]?.toFixed(0) ?? '',
+                              qr.bgSubValues[i] !== undefined ? (qr.bgSubValues[i] >= 10 ? qr.bgSubValues[i].toFixed(0) : qr.bgSubValues[i].toFixed(1)) : '',
+                              qr.signals[i]?.toFixed(3) ?? '',
+                            ])
+                          })
                         }
                         return rows
                       }}
@@ -4382,34 +4415,50 @@ function ExportPNG({ divRef, defaultTitle }: { divRef: React.RefObject<HTMLDivEl
 
 // ─── Export CSV button (reused by both tables) ───────────────────────────────
 
-function ExportCSV({ defaultFilename, buildRows }: { defaultFilename: string; buildRows: () => string[][] }) {
-  const [filename, setFilename] = useState<string | null>(null)
-  if (filename !== null) {
+function ExportCSV({ defaultFilename, buildRowsWide, buildRowsTidy }: {
+  defaultFilename: string
+  buildRowsWide: () => string[][]
+  buildRowsTidy?: () => string[][]
+}) {
+  const [active, setActive] = useState<'wide' | 'tidy' | null>(null)
+  const [filename, setFilename] = useState('')
+  if (active !== null) {
     const doDownload = () => {
-      downloadCSV((filename.trim() || defaultFilename) + '.csv', buildRows())
-      setFilename(null)
+      const rows = active === 'tidy' && buildRowsTidy ? buildRowsTidy() : buildRowsWide()
+      downloadCSV((filename.trim() || defaultFilename) + '.csv', rows)
+      setActive(null)
     }
+    const close = () => setActive(null)
     return (
-      <div style={{ display: 'flex', gap: 4, alignItems: 'center' }}>
+      <div style={{ display: 'flex', gap: 4, alignItems: 'center', flexWrap: 'wrap' }}>
+        <span style={{ fontSize: 10, color: '#64748b', flexShrink: 0 }}>{active === 'tidy' ? 'Tidy' : 'Wide'}:</span>
         <input value={filename} onChange={e => setFilename(e.target.value)} autoFocus
-          onKeyDown={e => { if (e.key === 'Enter') doDownload(); if (e.key === 'Escape') setFilename(null) }}
-          style={{ fontSize: 11, padding: '2px 6px', background: '#0f172a', color: '#e2e8f0', border: '1px solid #475569', borderRadius: 4, width: 200 }} />
+          onKeyDown={e => { if (e.key === 'Enter') doDownload(); if (e.key === 'Escape') close() }}
+          style={{ fontSize: 11, padding: '2px 6px', background: '#0f172a', color: '#e2e8f0', border: '1px solid #475569', borderRadius: 4, width: 160 }} />
         <span style={{ fontSize: 10, color: '#64748b', flexShrink: 0 }}>.csv</span>
         <button onClick={doDownload}
           style={{ fontSize: 10, padding: '2px 8px', background: '#0ea5e9', color: '#fff', border: 'none', borderRadius: 3, cursor: 'pointer', flexShrink: 0 }}>
           Download
         </button>
-        <button onClick={() => setFilename(null)}
+        <button onClick={close}
           style={{ fontSize: 10, padding: '2px 6px', background: '#334155', color: '#94a3b8', border: 'none', borderRadius: 3, cursor: 'pointer' }}>
           ✕
         </button>
       </div>
     )
   }
+  const openFmt = (fmt: 'wide' | 'tidy') => { setFilename(defaultFilename + '_' + fmt); setActive(fmt) }
   return (
-    <button onClick={() => setFilename(defaultFilename)} style={{ ...btnSmall, fontSize: 10, padding: '2px 8px' }}>
-      Export CSV
-    </button>
+    <div style={{ display: 'flex', gap: 4 }}>
+      <button onClick={() => openFmt('wide')} style={{ ...btnSmall, fontSize: 10, padding: '2px 8px' }}>
+        Export Wide CSV
+      </button>
+      {buildRowsTidy && (
+        <button onClick={() => openFmt('tidy')} style={{ ...btnSmall, fontSize: 10, padding: '2px 8px' }}>
+          Export Tidy CSV
+        </button>
+      )}
+    </div>
   )
 }
 
@@ -4442,12 +4491,17 @@ function DataTable({ strips, activeLanes, quantResults, imgFileName }: {
     ...cell, background: '#0f172a', color: '#94a3b8', fontSize: 10, fontWeight: 700,
     textAlign: 'center', position: 'sticky', top: 0, zIndex: 1
   }
-  const buildRows = () => {
-    const laneHeaders = activeLanes.map((l, i) => {
-      const lbl = l.label ? `Lane ${i + 1} / ${l.label}` : `Lane ${i + 1}`
-      return l.concentration !== null ? `${lbl} (${l.concentration} ${l.unit})` : lbl
-    })
-    const rows: string[][] = [['Antibody', 'Metric', 'Background', ...laneHeaders]]
+  const laneUnit = (l: Lane) => l.unit === 'custom' ? l.customUnit : l.unit
+  const laneColHeader = (l: Lane, i: number) => {
+    const u = laneUnit(l)
+    const concStr = l.concentration !== null
+      ? (u === 'unit' || u === 'none' ? String(l.concentration) : `${l.concentration} ${u}`)
+      : null
+    if (l.label && concStr) return `${l.label} ${concStr}`
+    return l.label || concStr || `Lane ${i + 1}`
+  }
+  const buildRowsWide = () => {
+    const rows: string[][] = [['Antibody', 'Metric', 'Background', ...activeLanes.map(laneColHeader)]]
     strips.forEach(strip => {
       const qr = quantResults.get(strip.id)
       rows.push([strip.name, 'Raw total intensity',
@@ -4460,11 +4514,32 @@ function DataTable({ strips, activeLanes, quantResults, imgFileName }: {
     })
     return rows
   }
+  const buildRowsTidy = () => {
+    const rows: string[][] = [['Antibody', 'Lane', 'Label', 'Concentration', 'Unit', 'Background', 'Raw total intensity', 'After background sub', 'Signal (normalized)']]
+    strips.forEach(strip => {
+      const qr = quantResults.get(strip.id)
+      const bg = qr && qr.bgTotal > 0 ? qr.bgTotal.toFixed(0) : ''
+      activeLanes.forEach((lane, i) => {
+        rows.push([
+          strip.name,
+          String(i + 1),
+          lane.label,
+          lane.concentration !== null ? String(lane.concentration) : '',
+          laneUnit(lane),
+          bg,
+          qr ? qr.rawTotals[i]?.toFixed(0) ?? '' : '',
+          qr && qr.bgSubValues[i] !== undefined ? (qr.bgSubValues[i] >= 10 ? qr.bgSubValues[i].toFixed(0) : qr.bgSubValues[i].toFixed(1)) : '',
+          qr ? qr.signals[i]?.toFixed(3) ?? '' : '',
+        ])
+      })
+    })
+    return rows
+  }
   return (
     <div style={{ marginTop: 16, overflowX: 'auto', border: '1px solid #334155', borderRadius: 8, paddingBottom: 14 }}>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '6px 12px', borderBottom: '1px solid #334155' }}>
         <span style={{ fontSize: 10, fontWeight: 700, color: '#7dd3fc', textTransform: 'uppercase', letterSpacing: '0.07em' }}>Detailed Quantitation</span>
-        <ExportCSV defaultFilename={`${imgFileName}_quantitated_bands`} buildRows={buildRows} />
+        <ExportCSV defaultFilename={`${imgFileName}_quantitated_bands`} buildRowsWide={buildRowsWide} buildRowsTidy={buildRowsTidy} />
       </div>
       <table style={{ borderCollapse: 'collapse', fontSize: 11, minWidth: '100%' }}>
         <thead>
@@ -4539,15 +4614,37 @@ function SimpleTable({ strips, activeLanes, quantResults, imgFileName }: {
     ...cell, background: '#0f172a', color: '#94a3b8', fontSize: 10, fontWeight: 700,
     textAlign: 'center', position: 'sticky', top: 0, zIndex: 1
   }
-  const buildRows = () => {
-    const laneHeaders = activeLanes.map((l, i) => {
-      const lbl = l.label ? `Lane ${i + 1} / ${l.label}` : `Lane ${i + 1}`
-      return l.concentration !== null ? `${lbl} (${l.concentration} ${l.unit})` : lbl
-    })
-    const rows: string[][] = [['Antibody', ...laneHeaders]]
+  const laneUnit = (l: Lane) => l.unit === 'custom' ? l.customUnit : l.unit
+  const laneColHeader = (l: Lane, i: number) => {
+    const u = laneUnit(l)
+    const concStr = l.concentration !== null
+      ? (u === 'unit' || u === 'none' ? String(l.concentration) : `${l.concentration} ${u}`)
+      : null
+    if (l.label && concStr) return `${l.label} ${concStr}`
+    return l.label || concStr || `Lane ${i + 1}`
+  }
+  const buildRowsWide = () => {
+    const rows: string[][] = [['Antibody', ...activeLanes.map(laneColHeader)]]
     strips.forEach(strip => {
       const qr = quantResults.get(strip.id)
       rows.push([strip.name, ...(qr ? qr.signals.map(v => v.toFixed(3)) : activeLanes.map(() => ''))])
+    })
+    return rows
+  }
+  const buildRowsTidy = () => {
+    const rows: string[][] = [['Antibody', 'Lane', 'Label', 'Concentration', 'Unit', 'Signal (normalized)']]
+    strips.forEach(strip => {
+      const qr = quantResults.get(strip.id)
+      activeLanes.forEach((lane, i) => {
+        rows.push([
+          strip.name,
+          String(i + 1),
+          lane.label,
+          lane.concentration !== null ? String(lane.concentration) : '',
+          laneUnit(lane),
+          qr ? qr.signals[i]?.toFixed(3) ?? '' : '',
+        ])
+      })
     })
     return rows
   }
@@ -4560,7 +4657,7 @@ function SimpleTable({ strips, activeLanes, quantResults, imgFileName }: {
             ? <span style={{ fontSize: 9, color: '#34d399', textTransform: 'none', fontWeight: 400, marginLeft: 6 }}>÷ {lcStrip.name} (loading ctrl)</span>
             : !activeLanes.some(l => l.isNormRef) && <span style={{ fontSize: 9, color: '#f59e0b', textTransform: 'none', fontWeight: 400, marginLeft: 6 }}>(no ctrl lane — showing raw intensities)</span>}
         </span>
-        <ExportCSV defaultFilename={`${imgFileName}_quantitated_bands_normalized`} buildRows={buildRows} />
+        <ExportCSV defaultFilename={`${imgFileName}_quantitated_bands_normalized`} buildRowsWide={buildRowsWide} buildRowsTidy={buildRowsTidy} />
       </div>
       <table style={{ borderCollapse: 'collapse', fontSize: 11, minWidth: '100%' }}>
         <thead>
