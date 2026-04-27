@@ -2,3 +2,4 @@
 .antibody-input::placeholder { color: #334155; }
 .instructions-body p { margin-bottom: 10px; }
 .instructions-body ul { margin-bottom: 10px; }
+.experiment-name-input::placeholder { color: #334155; }
