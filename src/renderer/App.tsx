@@ -100,12 +100,18 @@ function uid() { return Math.random().toString(36).slice(2, 9) }
 // ─── Signal processing helpers ────────────────────────────────────────────────
 
 function smooth(arr: number[], win: number): number[] {
+  const len = arr.length
   return arr.map((_, i) => {
-    let s = 0, n = 0
-    for (let j = Math.max(0, i - win); j <= Math.min(arr.length - 1, i + win); j++) {
-      s += arr[j]; n++
+    let s = 0
+    for (let j = i - win; j <= i + win; j++) {
+      // Mirror-reflect index so edges get a symmetric window
+      let k = j
+      if (k < 0) k = -k
+      if (k >= len) k = 2 * (len - 1) - k
+      k = Math.max(0, Math.min(len - 1, k))
+      s += arr[k]
     }
-    return s / n
+    return s / (2 * win + 1)
   })
 }
 
@@ -508,11 +514,20 @@ function findLaneCenters(
   // Smooth with ~1/4 lane-width kernel
   const smoothed = smooth(profile, Math.max(1, Math.floor(laneW / 4)))
 
-  // Find all local maxima
+  // Find all local maxima, using plateau midpoints to avoid left-bias from >= comparison
   const peaks: { col: number; val: number }[] = []
-  for (let c = 1; c < cols - 1; c++) {
+  let c = 1
+  while (c < cols - 1) {
     if (smoothed[c] >= smoothed[c - 1] && smoothed[c] >= smoothed[c + 1]) {
-      peaks.push({ col: c, val: smoothed[c] })
+      const peakVal = smoothed[c]
+      let r = c
+      // Extend rightward across any flat plateau at this height
+      while (r + 1 < cols - 1 && Math.abs(smoothed[r + 1] - peakVal) < 0.001) r++
+      // Use midpoint of plateau so edge peaks are not biased left
+      peaks.push({ col: Math.round((c + r) / 2), val: peakVal })
+      c = r + 1
+    } else {
+      c++
     }
   }
 
@@ -798,6 +813,7 @@ export default function App() {
   const [imgFileName, setImgFileName] = useState('untitled')
   const [imgW, setImgW] = useState(0)
   const [imgH, setImgH] = useState(0)
+  const [canvasScrollLeft, setCanvasScrollLeft] = useState(0)
   const [rawChannelR, setRawChannelR] = useState<Float32Array | null>(null)
   const [rawChannelG, setRawChannelG] = useState<Float32Array | null>(null)
   const [rawChannelB, setRawChannelB] = useState<Float32Array | null>(null)
@@ -811,6 +827,8 @@ export default function App() {
   const loadedImgRef = useRef<HTMLImageElement | HTMLCanvasElement | null>(null)
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const containerRef = useRef<HTMLDivElement>(null)
+  const measureRef = useRef<HTMLDivElement>(null)
+  const canvasScrollWrapRef = useRef<HTMLDivElement>(null)
   const tablesRef = useRef<HTMLDivElement>(null)
   const [rawContainerW, setRawContainerW] = useState(800)
   const [containerH, setContainerH] = useState(900)
@@ -964,6 +982,8 @@ export default function App() {
   const canvasDisplayW = useMemo(() => {
     if (!imgW || !imgH) return rawContainerW
     const scaledW = Math.round(rawContainerW * zoomPct / 100)
+    // When user explicitly zooms above 100%, allow unrestricted size (canvas scrolls)
+    if (zoomPct > 100) return scaledW
     const maxH = Math.round(containerH * 0.80)
     const uncappedH = Math.round(scaledW * imgH / imgW)
     if (uncappedH <= maxH) return scaledW
@@ -979,18 +999,27 @@ export default function App() {
 
   useEffect(() => {
     const measure = () => {
-      if (containerRef.current) {
-        const w = containerRef.current.clientWidth - 2
-        const h = containerRef.current.clientHeight
-        if (w > 200) setRawContainerW(w)
-        if (h > 100) setContainerH(h)
-      }
+      // Use measureRef for width (unaffected by canvas overflow) and containerRef for height
+      const w = (measureRef.current ?? containerRef.current)?.clientWidth ?? 0
+      const h = containerRef.current?.clientHeight ?? 0
+      if (w > 200) setRawContainerW(w - 2)
+      if (h > 100) setContainerH(h)
     }
     measure()
     const ro = new ResizeObserver(measure)
+    if (measureRef.current) ro.observe(measureRef.current)
     if (containerRef.current) ro.observe(containerRef.current)
     return () => ro.disconnect()
   }, [])
+
+  // Track horizontal scroll of the canvas wrapper so handle positions stay in the viewport
+  useEffect(() => {
+    const el = canvasScrollWrapRef.current
+    if (!el) return
+    const onScroll = () => setCanvasScrollLeft(el.scrollLeft)
+    el.addEventListener('scroll', onScroll, { passive: true })
+    return () => el.removeEventListener('scroll', onScroll)
+  }, [imgSrc])  // re-attach whenever imgSrc changes (wrapper mounts/unmounts)
 
   // Drag-and-drop: capture phase on window fires before any element handler or browser default.
   // handleDropRef always points to the latest handler so the closure is never stale.
@@ -1656,8 +1685,12 @@ export default function App() {
           ctx.fillStyle = strip.color
           ctx.fillRect(hndX, top - 4, hndW, 7)       // top handle
           ctx.fillRect(hndX, bot - 3, hndW, 7)       // bottom handle
-          ctx.fillRect(rx - 4, hndY, 7, hndH)        // left handle
-          ctx.fillRect(rx + rw - 3, hndY, 7, hndH)   // right handle
+          const scrollL = canvasScrollWrapRef.current?.scrollLeft ?? 0
+          const wrapW = canvasScrollWrapRef.current?.clientWidth ?? canvasDisplayW
+          const viewL = scrollL
+          const viewR = scrollL + wrapW
+          ctx.fillRect(Math.max(viewL, rx), hndY, 7, hndH)                        // left handle
+          ctx.fillRect(Math.min(viewR, rx + rw) - 7, hndY, 7, hndH)              // right handle
         }
 
         // Label: small flag tab above the top-left corner of the strip
@@ -1759,7 +1792,7 @@ export default function App() {
         ctx.restore()
       })
     }
-  }, [imgSrc, canvasDisplayW, canvasDisplayH, roi, strips, drag, step, lanes, activeStripId, selectedBand, selectedBgStrip, toCanvas, showSaturation, adjustedImgVersion, useBgSubtract, bgPreviewTick, bandPreviewTick])
+  }, [imgSrc, canvasDisplayW, canvasDisplayH, roi, strips, drag, step, lanes, activeStripId, selectedBand, selectedBgStrip, toCanvas, showSaturation, adjustedImgVersion, useBgSubtract, bgPreviewTick, bandPreviewTick, canvasScrollLeft])
 
   useEffect(() => { drawCanvas() }, [drawCanvas])
 
@@ -1800,7 +1833,13 @@ export default function App() {
         if (Math.abs(iy - bot) <= edgeZone) return { id: s.id, part: 'bottom' }
         if (iy >= top && iy <= bot) {
           if (Math.abs(ix - leftEdge) <= edgeZoneX) return { id: s.id, part: 'left' }
-          if (Math.abs(ix - rightEdge) <= edgeZoneX) return { id: s.id, part: 'right' }
+          // Right handle may be clamped to viewport right edge — use clamped position for hit test
+          const rightEdgeCanvas = rightEdge / imgWRef.current * cdWRef.current
+          const scrollL = canvasScrollWrapRef.current?.scrollLeft ?? 0
+          const wrapW = canvasScrollWrapRef.current?.clientWidth ?? cdWRef.current
+          const clampedRightCanvas = Math.min(scrollL + wrapW, rightEdgeCanvas)
+          const clampedRightImg = clampedRightCanvas / cdWRef.current * imgWRef.current
+          if (Math.abs(ix - clampedRightImg) <= edgeZoneX) return { id: s.id, part: 'right' }
         }
       }
       if (iy >= top && iy <= bot) return { id: s.id, part: 'body' }
@@ -1888,8 +1927,15 @@ export default function App() {
         }
         setRoi(newRoi)
       } else if (d.type === 'strip-move') {
-        setStrips(prev => prev.map(s => s.id === d.id
-          ? { ...s, yCenter: d.origYCenter + (iy - d.startIY), xOffset: d.origXOffset + (ix - d.startIX) } : s))
+        const r = roiRef.current
+        setStrips(prev => prev.map(s => {
+          if (s.id !== d.id) return s
+          const rawOffset = d.origXOffset + (ix - d.startIX)
+          // Clamp so left and right handles stay within the image bounds
+          const minOffset = r ? -r.x - s.xTrimL : rawOffset
+          const maxOffset = r ? imgWRef.current - r.x - r.w + s.xTrimR : rawOffset
+          return { ...s, yCenter: d.origYCenter + (iy - d.startIY), xOffset: Math.max(minOffset, Math.min(maxOffset, rawOffset)) }
+        }))
       } else if (d.type === 'strip-resize') {
         if (d.edge === 'left' || d.edge === 'right') {
           const dx = ix - d.startIX
@@ -2528,7 +2574,7 @@ export default function App() {
             <p style={{ marginTop: 0 }}>Before uploading, enter an <b>experiment name</b> in the toolbar at the top — it is automatically prepended to all downloaded filenames and plot titles, keeping multiple analyses organized. The sidebar guides you step by step: a numbered, bordered panel shows a contextual hint telling you what to do next. When you are ready to advance, click the <b>Next</b> button that appears <em>below</em> the panel.</p>
             <p>Drag and drop or click to upload your blot image. Supported formats: PNG, JPG, TIFF (including multi-page), and PDF. To load a stack of multiple exposures, select multiple files at once. In the <b>Image Adjustments &amp; Analysis</b> panel, use the Brightness and Contrast sliders and the <b>Invert display</b> toggle to improve visibility — these display settings do not affect quantitation. Use <b>A/B compare</b> to compare your adjusted view against the original. Note: Brightness, Contrast, and A/B compare are not available when a stack is loaded — use them on single images only. The <b>Highlight saturated / clipped pixels</b> toggle marks overexposed and zero-value pixels on the canvas — useful for checking image quality before quantitating, and available for stacks. The <b>Dark bands on white background</b> checkbox sets signal polarity for quantitation; the app auto-detects this on upload but you can override it if needed.</p>
             <p>The <b>Levels</b> editor provides finer control over how the image is displayed. It shows a histogram of pixel brightness and three draggable markers — <b>Lo</b>, <b>Mid</b>, and <b>Hi</b> — that remap the input brightness range to full black–white output. Dragging Lo rightward clips the shadows to black; dragging Hi leftward clips the highlights to white; dragging Mid (the gamma handle between them) brightens or darkens midtones non-linearly. An <b>Auto levels</b> button sets Lo and Hi to the 1st and 99th percentile of the image brightness distribution, which is a good starting point for most blots. Like Brightness/Contrast, Levels affects display only and has no effect on quantitation.</p>
-            <p>Use the <b>Zoom</b> control below the canvas (–/+ buttons or a numeric input) to scale the canvas view from 10% to 100%. Zooming in makes it easier to inspect and adjust band boxes on dense blots. The zoom affects display only — all coordinates and measurements remain at full resolution.</p>
+            <p>Use the <b>Zoom</b> control below the canvas (–/+ buttons or a numeric input) to scale the canvas view from 10% to 200%. Zooming in makes it easier to inspect and adjust band boxes on dense blots. The zoom affects display only — all coordinates and measurements remain at full resolution.</p>
             <p>Click and drag on the image to define a Region of Interest (ROI) that spans all the lanes and strips you want to analyze. Resize it by dragging any edge. If your original image is very large, use the <b>Crop image to ROI</b> button to permanently trim the image to just the ROI — this is only available before any antibody strips are defined, and is irreversible within the session. When drawing the ROI before cropping, leave a margin of empty blot space around the bands — you will need room outside the strip boundaries to place background subtraction boxes later.</p>
 
             </div>
@@ -2712,7 +2758,7 @@ export default function App() {
             </button>
           ))}
           <button
-            onClick={() => { setSaveFileName(`${imgFileName}_analysis`); setSaveModalOpen(true) }}
+            onClick={() => { setSaveFileName(experimentName ? `${experimentName}_band_analyses` : `${imgFileName}_analysis`); setSaveModalOpen(true) }}
             disabled={!imgSrc}
             title="Save analysis to .wba file"
             style={{
@@ -3239,7 +3285,9 @@ export default function App() {
         </div>
 
         {/* Canvas + Spreadsheet */}
-        <div ref={containerRef} style={{ flex: 1, overflowY: 'auto', padding: 16, minWidth: 0 }}>
+        <div ref={containerRef} style={{ flex: 1, overflowY: 'auto', padding: 16, minWidth: 0, position: 'relative' }}>
+          {/* Hidden zero-height div for stable width measurement, unaffected by canvas overflow */}
+          <div ref={measureRef} style={{ position: 'absolute', top: 0, left: 0, right: 0, height: 0, pointerEvents: 'none' }} />
           {/* Canvas + stack nav — sticky so image stays visible while tables scroll below */}
           <div style={{ position: 'sticky', top: 0, zIndex: 10, background: '#0f172a', paddingBottom: 12, marginLeft: -16, marginRight: -16, paddingLeft: 16, paddingRight: 16 }}>
             {/* Image stack navigation bar */}
@@ -3274,9 +3322,11 @@ export default function App() {
             )}
             {imgSrc ? (
               <div>
-                <canvas ref={canvasRef} width={canvasDisplayW} height={canvasDisplayH}
-                  style={{ display: 'block', maxWidth: '100%', border: '1px solid #334155', borderRadius: 6, cursor: canvasCursor }}
-                  onMouseDown={onMouseDown} />
+                <div ref={canvasScrollWrapRef} style={{ overflowX: 'auto' }}>
+                  <canvas ref={canvasRef} width={canvasDisplayW} height={canvasDisplayH}
+                    style={{ display: 'block', border: '1px solid #334155', borderRadius: 6, cursor: canvasCursor }}
+                    onMouseDown={onMouseDown} />
+                </div>
                 {/* Zoom control — below canvas, left-aligned */}
                 <div style={{ display: 'flex', alignItems: 'center', gap: 1, marginTop: 4 }}>
                   <span style={{ fontSize: 10, color: '#64748b', marginRight: 4 }}>Zoom</span>
@@ -3287,13 +3337,13 @@ export default function App() {
                     −
                   </button>
                   <input
-                    type="number" min={10} max={100} value={zoomPct}
-                    onChange={e => setZoomPct(Math.max(10, Math.min(100, Number(e.target.value))))}
+                    type="number" min={10} max={200} value={zoomPct}
+                    onChange={e => setZoomPct(Math.max(10, Math.min(200, Number(e.target.value))))}
                     style={{ width: 36, fontSize: 11, textAlign: 'center', background: '#1e293b', border: '1px solid #334155',
                       borderRadius: 3, color: '#e2e8f0', outline: 'none', padding: '1px 2px', MozAppearance: 'textfield' } as React.CSSProperties} />
                   <span style={{ fontSize: 10, color: '#64748b' }}>%</span>
                   <button
-                    onClick={() => setZoomPct(z => Math.min(100, Math.round((z + 10) / 5) * 5))}
+                    onClick={() => setZoomPct(z => Math.min(200, Math.round((z + 10) / 5) * 5))}
                     style={{ width: 18, height: 18, lineHeight: '16px', textAlign: 'center', fontSize: 13, fontWeight: 700,
                       background: '#1e293b', border: '1px solid #334155', color: '#94a3b8', cursor: 'pointer', padding: 0, borderRadius: 3 }}>
                     +
@@ -3828,7 +3878,7 @@ function BarPlot({ strip, activeLanes, signals, width, axisSettings }: {
 
   return (<>
     <div ref={divRef} style={{ width, height: 220 }} />
-    <ExportPNG divRef={divRef} defaultTitle={experimentName ? `${experimentName}_${strip.name}` : strip.name} />
+    <ExportPNG divRef={divRef} defaultTitle={experimentName ? `${experimentName}_${strip.name}_bar_chart` : `${strip.name}_bar_chart`} />
   </>)
 }
 
@@ -3930,7 +3980,7 @@ function SingleGroupPlot({ strip, groupLanes, groupSignals, groupLabel, seriesCo
 
   return (<>
     <div ref={divRef} style={{ width, height: 200 }} />
-    <ExportPNG divRef={divRef} defaultTitle={experimentName ? `${experimentName}_${strip.name}_${groupLabel}` : `${strip.name}_${groupLabel}`} />
+    <ExportPNG divRef={divRef} defaultTitle={experimentName ? `${experimentName}_${strip.name}_${groupLabel}_scatter_plot` : `${strip.name}_${groupLabel}_scatter_plot`} />
   </>)
 }
 
@@ -4183,7 +4233,7 @@ function PlotStrip({ strip, activeLanes, signals, width, axisSettings, showDoseR
 
   return (<>
     <div ref={divRef} style={{ width, height: 220 }} />
-    <ExportPNG divRef={divRef} defaultTitle={experimentName ? `${experimentName}_${strip.name}` : strip.name} />
+    <ExportPNG divRef={divRef} defaultTitle={experimentName ? `${experimentName}_${strip.name}_scatter_plot` : `${strip.name}_scatter_plot`} />
   </>)
 }
 
@@ -4272,7 +4322,7 @@ function CombinedBarPlot({ strips, activeLanes, quantResults, width }: {
   const comboTitle = `combo_${strips.map(s => s.name).join('_')}`
   return (<>
     <div ref={divRef} style={{ width, height: 280, borderBottom: '1px solid #334155' }} />
-    <ExportPNG divRef={divRef} defaultTitle={experimentName ? `${experimentName}_${comboTitle}` : comboTitle} />
+    <ExportPNG divRef={divRef} defaultTitle={experimentName ? `${experimentName}_${comboTitle}_bar_chart` : `${comboTitle}_bar_chart`} />
   </>)
 }
 
@@ -4436,7 +4486,7 @@ function CombinedPlot({ strips, activeLanes, quantResults, showDoseResponse, fit
   const comboTitle = `combo_${strips.map(s => s.name).join('_')}`
   return (<>
     <div ref={divRef} style={{ width, height: 250, borderBottom: '1px solid #334155' }} />
-    <ExportPNG divRef={divRef} defaultTitle={experimentName ? `${experimentName}_${comboTitle}` : comboTitle} />
+    <ExportPNG divRef={divRef} defaultTitle={experimentName ? `${experimentName}_${comboTitle}_scatter_plot` : `${comboTitle}_scatter_plot`} />
   </>)
 }
 
@@ -4750,7 +4800,7 @@ function DataTable({ strips, activeLanes, quantResults, imgFileName }: {
     <div style={{ marginTop: 16, overflowX: 'auto', border: '1px solid #334155', borderRadius: 8, paddingBottom: 14 }}>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '6px 12px', borderBottom: '1px solid #334155' }}>
         <span style={{ fontSize: 10, fontWeight: 700, color: '#7dd3fc', textTransform: 'uppercase', letterSpacing: '0.07em' }}>Detailed Quantitation</span>
-        <ExportCSV defaultFilename={`${experimentName ? experimentName + '_' : ''}${imgFileName}_quantitated_bands`} buildRowsWide={buildRowsWide} buildRowsTidy={buildRowsTidy} />
+        <ExportCSV defaultFilename={experimentName ? `${experimentName}_quantitated_bands` : `${imgFileName}_quantitated_bands`} buildRowsWide={buildRowsWide} buildRowsTidy={buildRowsTidy} />
       </div>
       <table style={{ borderCollapse: 'collapse', fontSize: 11, minWidth: '100%' }}>
         <thead>
@@ -4869,7 +4919,7 @@ function SimpleTable({ strips, activeLanes, quantResults, imgFileName }: {
             ? <span style={{ fontSize: 9, color: '#34d399', textTransform: 'none', fontWeight: 400, marginLeft: 6 }}>÷ {lcStrip.name} (loading ctrl)</span>
             : !activeLanes.some(l => l.isNormRef) && <span style={{ fontSize: 9, color: '#f59e0b', textTransform: 'none', fontWeight: 400, marginLeft: 6 }}>(no ctrl lane — showing raw intensities)</span>}
         </span>
-        <ExportCSV defaultFilename={`${experimentName ? experimentName + '_' : ''}${imgFileName}_quantitated_bands_normalized`} buildRowsWide={buildRowsWide} buildRowsTidy={buildRowsTidy} />
+        <ExportCSV defaultFilename={experimentName ? `${experimentName}_quantitated_bands_normalized` : `${imgFileName}_quantitated_bands_normalized`} buildRowsWide={buildRowsWide} buildRowsTidy={buildRowsTidy} />
       </div>
       <table style={{ borderCollapse: 'collapse', fontSize: 11, minWidth: '100%' }}>
         <thead>
