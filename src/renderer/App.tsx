@@ -835,7 +835,7 @@ export default function App() {
 
   const [step, setStep] = useState<Step>(1)
   const [isMobile, setIsMobile] = useState(() => window.innerWidth < 768)
-  const [mobileTab, setMobileTab] = useState<'sidebar' | 'canvas' | 'plots'>('canvas')
+  const [mobileTab, setMobileTab] = useState<'sidebar' | 'canvas' | 'plots'>('sidebar')
   const [roi, setRoi] = useState<ROI | null>(null)
   const [antibodyInput, setAntibodyInput] = useState('')
   const [strips, setStrips] = useState<Strip[]>([])
@@ -2858,19 +2858,27 @@ export default function App() {
             <div style={{ border: '1px solid #334155', borderRadius: 10, padding: 10, display: 'flex', flexDirection: 'column', gap: 10 }}>
               <StepGuide step={step} imgSrc={imgSrc} roi={roi} strips={strips} lanes={lanes} allApproved={allApproved} />
               <SideSection title="Upload Image">
-                <label style={{ display: 'block', cursor: 'pointer', padding: 10, border: '2px dashed #475569', borderRadius: 8, textAlign: 'center', color: '#94a3b8', fontSize: 13 }}>
-                  Click or drag · PNG / JPG / TIFF / PDF
+                <label style={{ display: 'block', cursor: 'pointer', padding: 10, border: '2px dashed #475569', borderRadius: 8, textAlign: 'center', color: '#94a3b8', fontSize: 13, position: 'relative', overflow: 'hidden' }}>
+                  {isMobile ? 'Tap to load image · PNG / JPG / TIFF' : 'Click or drag · PNG / JPG / TIFF / PDF'}
                   {!isMobile && <div style={{ fontSize: 10, color: '#64748b', marginTop: 3 }}>Select multiple files at once to load as a stack</div>}
-                  <input type="file" multiple={!isMobile} accept="image/*,.pdf,.tif,.tiff" style={{ display: 'none' }} onChange={handleUpload} />
+                  <input type="file" multiple={!isMobile} accept="image/*,.pdf,.tif,.tiff"
+                    style={isMobile
+                      ? { position: 'absolute', inset: 0, opacity: 0, cursor: 'pointer', fontSize: 0 }
+                      : { display: 'none' }}
+                    onChange={handleUpload} />
                 </label>
                 {uploadError && <div style={{ fontSize: 11, color: '#f87171', marginTop: 5, wordBreak: 'break-word' }}>{uploadError}</div>}
                 {imgSrc && <div style={{ fontSize: 11, color: '#22d3ee', marginTop: 5 }}>{imgW}×{imgH} px</div>}
                 {/* Add more images to an existing stack */}
                 {imgSrc && (
                   <div style={{ marginTop: 8 }}>
-                    <label style={{ display: 'block', cursor: 'pointer' }}>
+                    <label style={{ display: 'block', cursor: 'pointer', position: 'relative', overflow: 'hidden' }}>
                       <div style={{ ...btnSmall, width: '100%', textAlign: 'center', fontSize: 11 }}>+ Add image(s) to stack</div>
-                      <input type="file" multiple={!isMobile} accept="image/*,.pdf,.tif,.tiff" style={{ display: 'none' }} onChange={handleAddToStack} />
+                      <input type="file" multiple={!isMobile} accept="image/*,.pdf,.tif,.tiff"
+                        style={isMobile
+                          ? { position: 'absolute', inset: 0, opacity: 0, cursor: 'pointer', fontSize: 0 }
+                          : { display: 'none' }}
+                        onChange={handleAddToStack} />
                     </label>
                     <div style={{ fontSize: 10, color: '#475569', marginTop: 3, lineHeight: 1.4 }}>
                       Adds to the current image without resetting ROI or strips.
@@ -3324,9 +3332,13 @@ export default function App() {
                 ))}
                 {/* Add more images */}
                 <div style={{ borderTop: '1px solid #1e293b', marginTop: 8, paddingTop: 8 }}>
-                  <label style={{ display: 'block', cursor: 'pointer' }}>
+                  <label style={{ display: 'block', cursor: 'pointer', position: 'relative', overflow: 'hidden' }}>
                     <div style={{ ...btnSmall, width: '100%', textAlign: 'center', fontSize: 11 }}>+ Add image(s) to stack</div>
-                    <input type="file" multiple={!isMobile} accept="image/*,.pdf,.tif,.tiff" style={{ display: 'none' }} onChange={handleAddToStack} />
+                    <input type="file" multiple={!isMobile} accept="image/*,.pdf,.tif,.tiff"
+                      style={isMobile
+                        ? { position: 'absolute', inset: 0, opacity: 0, cursor: 'pointer', fontSize: 0 }
+                        : { display: 'none' }}
+                      onChange={handleAddToStack} />
                   </label>
                   {uploadError && <div style={{ fontSize: 10, color: '#f87171', marginTop: 4, wordBreak: 'break-word' }}>{uploadError}</div>}
                 </div>
