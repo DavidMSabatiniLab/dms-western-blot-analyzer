@@ -834,6 +834,8 @@ export default function App() {
   const [containerH, setContainerH] = useState(900)
 
   const [step, setStep] = useState<Step>(1)
+  const [isMobile, setIsMobile] = useState(() => window.innerWidth < 768)
+  const [mobileTab, setMobileTab] = useState<'sidebar' | 'canvas' | 'plots'>('canvas')
   const [roi, setRoi] = useState<ROI | null>(null)
   const [antibodyInput, setAntibodyInput] = useState('')
   const [strips, setStrips] = useState<Strip[]>([])
@@ -915,6 +917,12 @@ export default function App() {
       return next
     })
   }, [lanes])
+
+  useEffect(() => {
+    const handler = () => setIsMobile(window.innerWidth < 768)
+    window.addEventListener('resize', handler)
+    return () => window.removeEventListener('resize', handler)
+  }, [])
 
   const dragRef = useRef<DragState | null>(null); dragRef.current = drag
   const imgWRef = useRef(0); imgWRef.current = imgW
@@ -2514,7 +2522,7 @@ export default function App() {
 
       {saveModalOpen && (
         <div onClick={() => setSaveModalOpen(false)} style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.6)', zIndex: 1000, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-          <div onClick={e => e.stopPropagation()} style={{ background: '#1e293b', border: '1px solid #334155', borderRadius: 10, padding: '24px 28px', width: 360, color: '#e2e8f0' }}>
+          <div onClick={e => e.stopPropagation()} style={{ background: '#1e293b', border: '1px solid #334155', borderRadius: 10, padding: '24px 28px', width: isMobile ? '95vw' : 360, color: '#e2e8f0' }}>
             <div style={{ fontSize: 14, fontWeight: 700, marginBottom: 14, color: '#7dd3fc' }}>Save Analysis</div>
             {stackImages.length > 1 && (
               <div style={{ fontSize: 11, color: '#fbbf24', background: '#422006', border: '1px solid #92400e', borderRadius: 6, padding: '7px 10px', marginBottom: 14, lineHeight: 1.5 }}>
@@ -2542,7 +2550,7 @@ export default function App() {
 
       {showInstructions && (
         <div onClick={() => setShowInstructions(false)} style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.7)', zIndex: 1000, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-          <div onClick={e => e.stopPropagation()} className="instructions-body" style={{ background: '#1e293b', border: '1px solid #334155', borderRadius: 10, padding: '28px 32px', maxWidth: 680, width: '90%', maxHeight: '85vh', overflowY: 'auto', color: '#e2e8f0', fontSize: 13, lineHeight: 1.7 }}>
+          <div onClick={e => e.stopPropagation()} className="instructions-body" style={{ background: '#1e293b', border: '1px solid #334155', borderRadius: 10, padding: isMobile ? '16px 18px' : '28px 32px', maxWidth: 680, width: isMobile ? '98vw' : '90%', maxHeight: '90vh', overflowY: 'auto', color: '#e2e8f0', fontSize: 13, lineHeight: 1.7 }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: 18 }}>
               <span style={{ fontSize: 16, fontWeight: 700, color: '#38bdf8' }}>DMS Western Blot Analyzer <span style={{ fontWeight: 400, fontSize: 12, color: '#64748b' }}>{APP_VERSION}</span></span>
               <button onClick={() => setShowInstructions(false)} style={{ background: 'none', border: 'none', color: '#64748b', fontSize: 18, cursor: 'pointer', lineHeight: 1 }}>✕</button>
@@ -2729,67 +2737,110 @@ export default function App() {
         </div>
       )}
 
-      <div style={{ padding: '12px 20px', borderBottom: '1px solid #1e293b', display: 'flex', alignItems: 'center', gap: 16 }}>
-        <span style={{ fontSize: 17, fontWeight: 700, color: '#38bdf8', flexShrink: 0 }}>DMS Western Blot Analyzer <span style={{ fontWeight: 400, fontSize: 13, color: '#64748b' }}>{APP_VERSION}</span></span>
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 2, flexShrink: 0 }}>
-          <span style={{ fontSize: 9, fontWeight: 600, color: '#7dd3fc', textTransform: 'uppercase', letterSpacing: '0.06em', paddingLeft: 4 }}>Experiment name/number</span>
-          <input
-            value={experimentName}
-            onChange={e => setExperimentName(e.target.value)}
-            placeholder="e.g. Exp-Yas007"
-            title="Experiment name/number — added to plot titles and downloaded file names"
-            className="experiment-name-input"
-            style={{ fontSize: 12, padding: '3px 10px', borderRadius: 14, border: experimentName ? '1px solid #334155' : '1px solid #0e7490', background: experimentName ? '#0f172a' : '#0c1a24', color: '#e2e8f0', width: 190, outline: 'none' }}
-          />
-        </div>
-        <div style={{ display: 'flex', gap: 6 }}>
-          <button onClick={() => setShowInstructions(true)} style={{
-            padding: '4px 14px', borderRadius: 20, border: '1px solid #334155', cursor: 'pointer', fontSize: 12, fontWeight: 600,
-            background: '#0f172a', color: '#94a3b8',
-          }}>Instructions</button>
-          {([1, 2, 3] as Step[]).map(n => (
-            <button key={n} onClick={() => setStep(n)} style={{
-              padding: '4px 14px', borderRadius: 20, border: 'none', cursor: 'pointer', fontSize: 12, fontWeight: 600,
-              background: step === n ? '#0ea5e9' : '#1e293b',
-              color: step === n ? '#fff' : '#64748b',
-              outline: step === n ? '2px solid #38bdf8' : 'none', outlineOffset: 1
-            }}>
-              {n === 1 ? '1 · Load Image & ROI' : n === 2 ? '2 · Designate Antibodies/Proteins' : '3 · Label Lanes & Quantitate'}
-            </button>
-          ))}
-          <button
-            onClick={() => { setSaveFileName(experimentName ? `${experimentName}_band_analyses` : `${imgFileName}_analysis`); setSaveModalOpen(true) }}
-            disabled={!imgSrc}
-            title="Save analysis to .wba file"
-            style={{
-              padding: '4px 14px', borderRadius: 20, border: '1px solid #334155',
-              cursor: imgSrc ? 'pointer' : 'default', fontSize: 12, fontWeight: 600,
-              background: '#0f172a', color: imgSrc ? '#94a3b8' : '#475569',
-              opacity: imgSrc ? 1 : 0.4, marginLeft: 6,
-            }}>
-            💾 Save
-          </button>
-          <label
-            title="Load a saved .wba analysis"
-            style={{
-              padding: '4px 14px', borderRadius: 20, border: '1px solid #334155',
-              cursor: 'pointer', fontSize: 12, fontWeight: 600,
-              background: '#0f172a', color: '#94a3b8',
-              display: 'inline-flex', alignItems: 'center', userSelect: 'none',
-            }}>
-            📂 Load
+      {isMobile ? (
+        /* ── Mobile header ── */
+        <div style={{ borderBottom: '1px solid #1e293b', padding: '8px 12px', display: 'flex', flexDirection: 'column', gap: 6 }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+            <span style={{ fontSize: 13, fontWeight: 700, color: '#38bdf8' }}>WB Analyzer <span style={{ fontWeight: 400, fontSize: 11, color: '#64748b' }}>{APP_VERSION}</span></span>
+            <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+              <button onClick={() => setShowInstructions(true)} style={{ padding: '4px 10px', borderRadius: 14, border: '1px solid #334155', cursor: 'pointer', fontSize: 11, background: '#0f172a', color: '#94a3b8' }}>Help</button>
+              <button
+                onClick={() => { setSaveFileName(experimentName ? `${experimentName}_band_analyses` : `${imgFileName}_analysis`); setSaveModalOpen(true) }}
+                disabled={!imgSrc}
+                style={{ padding: '4px 10px', borderRadius: 14, border: '1px solid #334155', cursor: imgSrc ? 'pointer' : 'default', fontSize: 11, background: '#0f172a', color: imgSrc ? '#94a3b8' : '#475569', opacity: imgSrc ? 1 : 0.4 }}>
+                Save
+              </button>
+              <label style={{ padding: '4px 10px', borderRadius: 14, border: '1px solid #334155', cursor: 'pointer', fontSize: 11, background: '#0f172a', color: '#94a3b8', display: 'inline-flex', alignItems: 'center', userSelect: 'none' }}>
+                Load
+                <input type="file" accept=".wba" style={{ display: 'none' }} onChange={e => { const f = e.target.files?.[0]; if (f) { loadAnalysis(f); e.target.value = '' } }} />
+              </label>
+            </div>
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <input
-              type="file" accept=".wba" style={{ display: 'none' }}
-              onChange={e => { const f = e.target.files?.[0]; if (f) { loadAnalysis(f); e.target.value = '' } }}
+              value={experimentName}
+              onChange={e => setExperimentName(e.target.value)}
+              placeholder="Experiment name (e.g. Exp-Yas007)"
+              className="experiment-name-input"
+              style={{ flex: 1, fontSize: 12, padding: '4px 10px', borderRadius: 14, border: experimentName ? '1px solid #334155' : '1px solid #0e7490', background: experimentName ? '#0f172a' : '#0c1a24', color: '#e2e8f0', outline: 'none' }}
             />
-          </label>
+          </div>
+          <div style={{ display: 'flex', gap: 4 }}>
+            {([1, 2, 3] as Step[]).map(n => (
+              <button key={n} onClick={() => { setStep(n); setMobileTab('sidebar') }} style={{
+                flex: 1, padding: '4px 2px', borderRadius: 6, border: 'none', cursor: 'pointer', fontSize: 10, fontWeight: 600,
+                background: step === n ? '#0ea5e9' : '#1e293b',
+                color: step === n ? '#fff' : '#64748b',
+              }}>
+                {n === 1 ? '1 · Load' : n === 2 ? '2 · Strips' : '3 · Lanes'}
+              </button>
+            ))}
+          </div>
         </div>
-      </div>
+      ) : (
+        /* ── Desktop header ── */
+        <div style={{ padding: '12px 20px', borderBottom: '1px solid #1e293b', display: 'flex', alignItems: 'center', gap: 16 }}>
+          <span style={{ fontSize: 17, fontWeight: 700, color: '#38bdf8', flexShrink: 0 }}>DMS Western Blot Analyzer <span style={{ fontWeight: 400, fontSize: 13, color: '#64748b' }}>{APP_VERSION}</span></span>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 2, flexShrink: 0 }}>
+            <span style={{ fontSize: 9, fontWeight: 600, color: '#7dd3fc', textTransform: 'uppercase', letterSpacing: '0.06em', paddingLeft: 4 }}>Experiment name/number</span>
+            <input
+              value={experimentName}
+              onChange={e => setExperimentName(e.target.value)}
+              placeholder="e.g. Exp-Yas007"
+              title="Experiment name/number — added to plot titles and downloaded file names"
+              className="experiment-name-input"
+              style={{ fontSize: 12, padding: '3px 10px', borderRadius: 14, border: experimentName ? '1px solid #334155' : '1px solid #0e7490', background: experimentName ? '#0f172a' : '#0c1a24', color: '#e2e8f0', width: 190, outline: 'none' }}
+            />
+          </div>
+          <div style={{ display: 'flex', gap: 6 }}>
+            <button onClick={() => setShowInstructions(true)} style={{
+              padding: '4px 14px', borderRadius: 20, border: '1px solid #334155', cursor: 'pointer', fontSize: 12, fontWeight: 600,
+              background: '#0f172a', color: '#94a3b8',
+            }}>Instructions</button>
+            {([1, 2, 3] as Step[]).map(n => (
+              <button key={n} onClick={() => setStep(n)} style={{
+                padding: '4px 14px', borderRadius: 20, border: 'none', cursor: 'pointer', fontSize: 12, fontWeight: 600,
+                background: step === n ? '#0ea5e9' : '#1e293b',
+                color: step === n ? '#fff' : '#64748b',
+                outline: step === n ? '2px solid #38bdf8' : 'none', outlineOffset: 1
+              }}>
+                {n === 1 ? '1 · Load Image & ROI' : n === 2 ? '2 · Designate Antibodies/Proteins' : '3 · Label Lanes & Quantitate'}
+              </button>
+            ))}
+            <button
+              onClick={() => { setSaveFileName(experimentName ? `${experimentName}_band_analyses` : `${imgFileName}_analysis`); setSaveModalOpen(true) }}
+              disabled={!imgSrc}
+              title="Save analysis to .wba file"
+              style={{
+                padding: '4px 14px', borderRadius: 20, border: '1px solid #334155',
+                cursor: imgSrc ? 'pointer' : 'default', fontSize: 12, fontWeight: 600,
+                background: '#0f172a', color: imgSrc ? '#94a3b8' : '#475569',
+                opacity: imgSrc ? 1 : 0.4, marginLeft: 6,
+              }}>
+              💾 Save
+            </button>
+            <label
+              title="Load a saved .wba analysis"
+              style={{
+                padding: '4px 14px', borderRadius: 20, border: '1px solid #334155',
+                cursor: 'pointer', fontSize: 12, fontWeight: 600,
+                background: '#0f172a', color: '#94a3b8',
+                display: 'inline-flex', alignItems: 'center', userSelect: 'none',
+              }}>
+              📂 Load
+              <input
+                type="file" accept=".wba" style={{ display: 'none' }}
+                onChange={e => { const f = e.target.files?.[0]; if (f) { loadAnalysis(f); e.target.value = '' } }}
+              />
+            </label>
+          </div>
+        </div>
+      )}
 
       <div style={{ display: 'flex', flex: 1, overflow: 'hidden', minHeight: 0 }}>
 
         {/* Sidebar */}
-        <div style={{ width: 265, flexShrink: 0, borderRight: '1px solid #1e293b', padding: 14, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 12 }}>
+        <div style={{ width: isMobile ? '100%' : 265, flexShrink: 0, borderRight: isMobile ? 'none' : '1px solid #1e293b', padding: 14, overflowY: 'auto', display: isMobile && mobileTab !== 'sidebar' ? 'none' : 'flex', flexDirection: 'column', gap: 12 }}>
 
           {/* Persistent stack indicator — visible across all steps */}
           {stackImages.length > 1 && (
@@ -3285,7 +3336,7 @@ export default function App() {
         </div>
 
         {/* Canvas + Spreadsheet */}
-        <div ref={containerRef} style={{ flex: 1, overflowY: 'auto', padding: 16, minWidth: 0, position: 'relative' }}>
+        <div ref={containerRef} style={{ flex: 1, overflowY: 'auto', padding: 16, minWidth: 0, position: 'relative', display: isMobile && mobileTab !== 'canvas' ? 'none' : undefined }}>
           {/* Hidden zero-height div for stable width measurement, unaffected by canvas overflow */}
           <div ref={measureRef} style={{ position: 'absolute', top: 0, left: 0, right: 0, height: 0, pointerEvents: 'none' }} />
           {/* Canvas + stack nav — sticky so image stays visible while tables scroll below */}
@@ -3526,15 +3577,15 @@ export default function App() {
         </div>
 
         {/* Plots */}
-        <div style={{ width: plotsExpanded ? 500 : 310, flexShrink: 0, borderLeft: '1px solid #1e293b', display: 'flex', flexDirection: 'column', transition: 'width 0.2s', minHeight: 0 }}>
+        <div style={{ width: isMobile ? '100%' : (plotsExpanded ? 500 : 310), flexShrink: 0, borderLeft: isMobile ? 'none' : '1px solid #1e293b', display: isMobile && mobileTab !== 'plots' ? 'none' : 'flex', flexDirection: 'column', transition: 'width 0.2s', minHeight: 0 }}>
           <div style={{ padding: '8px 12px', borderBottom: '1px solid #1e293b', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
             <span style={{ display: 'flex', alignItems: 'baseline', gap: 6 }}>
               <span style={{ fontSize: 12, fontWeight: 600, color: '#7dd3fc' }}>Plot Preview</span>
               <span style={{ fontSize: 9, color: '#94a3b8' }}>— not publication quality</span>
             </span>
-            <button onClick={() => setPlotsExpanded(p => !p)} style={{ ...btnSmall, fontSize: 11 }}>
+            {!isMobile && <button onClick={() => setPlotsExpanded(p => !p)} style={{ ...btnSmall, fontSize: 11 }}>
               {plotsExpanded ? '→ collapse' : '← expand'}
-            </button>
+            </button>}
           </div>
 
           {/* Global plot controls */}
@@ -3713,6 +3764,28 @@ export default function App() {
         </div>
 
       </div>
+
+      {/* Mobile tab bar */}
+      {isMobile && (
+        <div style={{ display: 'flex', borderTop: '1px solid #1e293b', background: '#0f172a', flexShrink: 0 }}>
+          {([
+            { id: 'sidebar', label: 'Sidebar' },
+            { id: 'canvas',  label: 'Canvas' },
+            { id: 'plots',   label: 'Plots' },
+          ] as const).map(tab => (
+            <button key={tab.id} onClick={() => setMobileTab(tab.id)} style={{
+              flex: 1, padding: '12px 4px', border: 'none', cursor: 'pointer',
+              fontSize: 12, fontWeight: 600,
+              background: mobileTab === tab.id ? '#1e293b' : 'transparent',
+              color: mobileTab === tab.id ? '#38bdf8' : '#64748b',
+              borderTop: mobileTab === tab.id ? '2px solid #0ea5e9' : '2px solid transparent',
+            }}>
+              {tab.label}
+            </button>
+          ))}
+        </div>
+      )}
+
     </div>
     </ExperimentNameContext.Provider>
   )
