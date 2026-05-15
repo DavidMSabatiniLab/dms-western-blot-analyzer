@@ -2859,11 +2859,11 @@ export default function App() {
               <StepGuide step={step} imgSrc={imgSrc} roi={roi} strips={strips} lanes={lanes} allApproved={allApproved} />
               <SideSection title="Upload Image">
                 {isMobile ? (
-                  /* iOS Safari: input must be the direct tap target — no label wrapper */
-                  <div style={{ position: 'relative', padding: 10, border: '2px dashed #475569', borderRadius: 8, textAlign: 'center', color: '#94a3b8', fontSize: 13, minHeight: 60, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                    Tap here to load image
+                  /* Mobile: fully visible native input — the only reliable approach on iOS Safari */
+                  <div style={{ border: '2px dashed #475569', borderRadius: 8, padding: 12 }}>
+                    <div style={{ fontSize: 12, color: '#94a3b8', marginBottom: 8, textAlign: 'center' }}>Select western blot image (PNG / JPG / TIFF)</div>
                     <input type="file" accept="image/*" onChange={handleUpload}
-                      style={{ position: 'absolute', top: 0, left: 0, width: '100%', height: '100%', opacity: 0, cursor: 'pointer' }} />
+                      style={{ display: 'block', width: '100%', fontSize: 14, color: '#94a3b8' }} />
                   </div>
                 ) : (
                   <label style={{ display: 'block', cursor: 'pointer', padding: 10, border: '2px dashed #475569', borderRadius: 8, textAlign: 'center', color: '#94a3b8', fontSize: 13 }}>
