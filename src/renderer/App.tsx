@@ -743,31 +743,41 @@ async function buildStackImages(file: File): Promise<StackImage[]> {
     const url = URL.createObjectURL(file)
     const img = new Image()
     img.onload = () => {
-      const w = img.naturalWidth, h = img.naturalHeight
-      const offCanvas = document.createElement('canvas')
-      offCanvas.width = w; offCanvas.height = h
-      const ctx = offCanvas.getContext('2d')!
-      ctx.drawImage(img, 0, 0)
-      const data = ctx.getImageData(0, 0, w, h).data
-      const r_ch = new Float32Array(w * h)
-      const g_ch = new Float32Array(w * h)
-      const b_ch = new Float32Array(w * h)
-      for (let i = 0; i < w * h; i++) {
-        r_ch[i] = data[i * 4] / 255
-        g_ch[i] = data[i * 4 + 1] / 255
-        b_ch[i] = data[i * 4 + 2] / 255
+      try {
+        const w = img.naturalWidth, h = img.naturalHeight
+        if (!w || !h) { reject(new Error('Image loaded but has zero dimensions')); return }
+        // Downscale if image is too large for mobile canvas limits (max ~16MP)
+        const MAX_PX = 16_000_000
+        const scale = (w * h > MAX_PX) ? Math.sqrt(MAX_PX / (w * h)) : 1
+        const dw = Math.floor(w * scale), dh = Math.floor(h * scale)
+        const offCanvas = document.createElement('canvas')
+        offCanvas.width = dw; offCanvas.height = dh
+        const ctx = offCanvas.getContext('2d')
+        if (!ctx) { reject(new Error('Could not create canvas context — image may be too large for this device')); return }
+        ctx.drawImage(img, 0, 0, dw, dh)
+        const data = ctx.getImageData(0, 0, dw, dh).data
+        const r_ch = new Float32Array(dw * dh)
+        const g_ch = new Float32Array(dw * dh)
+        const b_ch = new Float32Array(dw * dh)
+        for (let i = 0; i < dw * dh; i++) {
+          r_ch[i] = data[i * 4] / 255
+          g_ch[i] = data[i * 4 + 1] / 255
+          b_ch[i] = data[i * 4 + 2] / 255
+        }
+        const r_sorted = Float32Array.from(r_ch).sort()
+        resolve([{
+          id: uid(),
+          fileName: baseName,
+          imgSrc: url,
+          loadedImg: img,
+          rawChannelR: r_ch, rawChannelG: g_ch, rawChannelB: b_ch,
+          rawPixelW: dw, rawPixelH: dh,
+          bitDepth: 8, isColorImage: true,
+          medianBrightness: r_sorted[Math.floor(dw * dh * 0.5)],
+        }])
+      } catch (err) {
+        reject(err instanceof Error ? err : new Error(String(err)))
       }
-      const r_sorted = Float32Array.from(r_ch).sort()
-      resolve([{
-        id: uid(),
-        fileName: baseName,
-        imgSrc: url,
-        loadedImg: img,
-        rawChannelR: r_ch, rawChannelG: g_ch, rawChannelB: b_ch,
-        rawPixelW: w, rawPixelH: h,
-        bitDepth: 8, isColorImage: true,
-        medianBrightness: r_sorted[Math.floor(w * h * 0.5)],
-      }])
     }
     img.onerror = () => reject(new Error('Could not load image — is it a valid PNG/JPG?'))
     img.src = url
