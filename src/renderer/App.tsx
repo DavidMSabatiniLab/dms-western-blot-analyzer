@@ -834,6 +834,13 @@ export default function App() {
   const [channelMode, setChannelMode] = useState<ChannelMode>('avg')
   const [invertSignal, setInvertSignal] = useState(true)  // true = dark bands on light background
   const [uploadError, setUploadError] = useState<string | null>(null)
+  const [roiWasCropped, setRoiWasCropped] = useState(false)
+  const [preCropSnapshot, setPreCropSnapshot] = useState<{
+    imgSrc: string; loadedImg: HTMLImageElement | HTMLCanvasElement
+    rawChannelR: Float32Array | null; rawChannelG: Float32Array | null; rawChannelB: Float32Array | null
+    rawPixelW: number; rawPixelH: number; imgW: number; imgH: number
+    stackImages: StackImage[]
+  } | null>(null)
   const loadedImgRef = useRef<HTMLImageElement | HTMLCanvasElement | null>(null)
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const containerRef = useRef<HTMLDivElement>(null)
@@ -1125,7 +1132,7 @@ export default function App() {
     setRawChannelR(first.rawChannelR); setRawChannelG(first.rawChannelG); setRawChannelB(first.rawChannelB)
     setRawPixelW(first.rawPixelW); setRawPixelH(first.rawPixelH)
     setBitDepth(first.bitDepth); setIsColorImage(first.isColorImage)
-    setRoi(null); setStrips([]); setLanes([]); setStep(1)
+    setRoi(null); setStrips([]); setLanes([]); setStep(1); setRoiWasCropped(false); setPreCropSnapshot(null)
     setBrightness(100); setContrast(100)
     setLevelLo(0); setLevelMid(128); setLevelHi(255)
     setStackImages(normalized)
@@ -1282,6 +1289,13 @@ export default function App() {
     const rx = Math.round(roi.x), ry = Math.round(roi.y)
     const rw = Math.round(roi.w), rh = Math.round(roi.h)
     if (rw < 4 || rh < 4) return
+    // Save pre-crop state so "Back: Redraw ROI" can fully restore the original image
+    setPreCropSnapshot({
+      imgSrc: imgSrc!, loadedImg: loadedImgRef.current,
+      rawChannelR, rawChannelG, rawChannelB,
+      rawPixelW, rawPixelH, imgW, imgH,
+      stackImages: stackImagesRef.current,
+    })
 
     // Helper: apply the same crop to any StackImage
     const cropSI = (si: StackImage): StackImage => {
@@ -1341,6 +1355,7 @@ export default function App() {
     setRawPixelW(rw); setRawPixelH(rh)
     setImgW(rw); setImgH(rh)
     setRoi({ x: 0, y: 0, w: rw, h: rh })
+    setRoiWasCropped(true)
   }
 
   function getBandInfo(strip: Strip, gi: number, r: ROI) {
@@ -1442,15 +1457,20 @@ export default function App() {
           return { cx, cy: medianY, rotation: prevRot }
         })
 
-        // Position bgBox: above strip if room, below if room, else inside strip offset from band
-        const bgCyAbove = strip.yCenter - strip.height
-        const bgCyBelow = strip.yCenter + strip.height
-        const bgCy = bgCyAbove >= r.y ? bgCyAbove
-          : bgCyBelow <= r.y + r.h ? bgCyBelow
-          : strip.yCenter - strip.height * 0.35   // strip fills image — place inside near top
+        // Position bgBox side by side, horizontally centered in image, vertically centered in ROI
         // Preserve bgBox if already placed; only compute default for new strips
-        const bgBox = strip.bgBox ?? { cx: r.x + r.w / 2, cy: bgCy }
+        const bgBox = strip.bgBox ?? null // will be assigned below with index info
         return { ...strip, boxW: proposedW, boxH: proposedH, approved: false, bandCenters: newCenters, bgBox }
+      }).map((strip, i, arr) => {
+        if (strip.bgBox) return strip
+        const n = arr.length
+        const gap = 8
+        const totalW = arr.reduce((s, st) => s + st.boxW, 0) + (n - 1) * gap
+        const xOffset = arr.slice(0, i).reduce((s, st) => s + st.boxW + gap, 0)
+        const rawCx = r.x + (r.w - totalW) / 2 + xOffset + strip.boxW / 2
+        const cx = Math.max(r.x + strip.boxW / 2, Math.min(r.x + r.w - strip.boxW / 2, rawCx))
+        const cy = r.y + r.h / 2
+        return { ...strip, bgBox: { cx, cy } }
       }))
 
       setDetecting(false)
@@ -1483,15 +1503,21 @@ export default function App() {
 
   useEffect(() => {
     if (!useBgSubtract || !roi || strips.length === 0) return
-    setStrips(prev => prev.map(strip => {
-      if (strip.bgBox) return strip
-      const bgCyAbove = strip.yCenter - strip.height
-      const bgCyBelow = strip.yCenter + strip.height
-      const bgCy = bgCyAbove >= roi.y ? bgCyAbove
-        : bgCyBelow <= roi.y + roi.h ? bgCyBelow
-        : strip.yCenter - strip.height * 0.35   // strip fills image — place inside near top
-      return { ...strip, bgBox: { cx: roi.x + roi.w / 2, cy: bgCy } }
-    }))
+    setStrips(prev => {
+      const needsBox = prev.filter(s => !s.bgBox)
+      if (needsBox.length === 0) return prev
+      const n = prev.length
+      const gap = 8
+      return prev.map((strip, i) => {
+        if (strip.bgBox) return strip
+        const boxW = strip.boxW || 40
+        const totalW = n * boxW + (n - 1) * gap
+        const rawCx = roi.x + (roi.w - totalW) / 2 + boxW / 2 + i * (boxW + gap)
+        const cx = Math.max(roi.x + boxW / 2, Math.min(roi.x + roi.w - boxW / 2, rawCx))
+        const cy = roi.y + roi.h / 2
+        return { ...strip, bgBox: { cx, cy } }
+      })
+    })
   }, [useBgSubtract]) // eslint-disable-line react-hooks/exhaustive-deps
 
   const allApproved = strips.length > 0 && strips.every(s => s.approved)
@@ -1689,10 +1715,10 @@ export default function App() {
         const isActive = strip.id === activeStripId
 
         ctx.save()
-        ctx.fillStyle = strip.color + (isActive ? '22' : '0e')
+        ctx.fillStyle = strip.color + (isActive ? '22' : '14')
         ctx.fillRect(rx, top, rw, h)
-        ctx.strokeStyle = strip.color + (isActive ? 'ff' : '88')
-        ctx.lineWidth = isActive ? 1.5 : 0.75
+        ctx.strokeStyle = strip.color + (isActive ? 'ff' : 'dd')
+        ctx.lineWidth = isActive ? 1.5 : 1
         ctx.setLineDash(isActive ? [] : [4, 4])
         ctx.strokeRect(rx, top, rw, h)
         ctx.setLineDash([])
@@ -2590,10 +2616,11 @@ export default function App() {
             <div style={{ border: '1px solid #334155', borderRadius: 8, padding: '14px 16px' }}>
             <p style={{ fontWeight: 700, color: '#7dd3fc', marginBottom: 8, marginTop: 0 }}>Step 1 — Load Image &amp; ROI</p>
             <p style={{ marginTop: 0 }}>Before uploading, enter an <b>experiment name</b> in the toolbar at the top — it is automatically prepended to all downloaded filenames and plot titles, keeping multiple analyses organized. The sidebar guides you step by step: a numbered, bordered panel shows a contextual hint telling you what to do next. When you are ready to advance, click the <b>Next</b> button that appears <em>below</em> the panel.</p>
-            <p>Drag and drop or click to upload your blot image. Supported formats: PNG, JPG, TIFF (including multi-page), and PDF. To load a stack of multiple exposures, select multiple files at once. In the <b>Image Adjustments &amp; Analysis</b> panel, use the Brightness and Contrast sliders and the <b>Invert display</b> toggle to improve visibility — these display settings do not affect quantitation. Use <b>A/B compare</b> to compare your adjusted view against the original. Note: Brightness, Contrast, and A/B compare are not available when a stack is loaded — use them on single images only. The <b>Highlight saturated / clipped pixels</b> toggle marks overexposed and zero-value pixels on the canvas — useful for checking image quality before quantitating, and available for stacks. The <b>Dark bands on white background</b> checkbox sets signal polarity for quantitation; the app auto-detects this on upload but you can override it if needed.</p>
+            <p>Drag and drop or click to upload your blot image in the <b>Upload Image</b> panel. Supported formats: PNG, JPG, TIFF (including multi-page), and PDF. To load a stack of multiple exposures, select multiple files at once. Once an image is loaded, the <b>Upload Image</b> panel collapses automatically to save space — click its header arrow to expand it again if you need to add more images. In the <b>Image Adjustments &amp; Analysis</b> panel, use the Brightness and Contrast sliders and the <b>Invert display</b> toggle to improve visibility — these display settings do not affect quantitation. Use <b>A/B compare</b> to compare your adjusted view against the original. Note: Brightness, Contrast, and A/B compare are not available when a stack is loaded — use them on single images only. The <b>Highlight saturated / clipped pixels</b> toggle marks overexposed and zero-value pixels on the canvas — useful for checking image quality before quantitating, and available for stacks. The <b>Dark bands on white background</b> checkbox sets signal polarity for quantitation; the app auto-detects this on upload but you can override it if needed.</p>
             <p>The <b>Levels</b> editor provides finer control over how the image is displayed. It shows a histogram of pixel brightness and three draggable markers — <b>Lo</b>, <b>Mid</b>, and <b>Hi</b> — that remap the input brightness range to full black–white output. Dragging Lo rightward clips the shadows to black; dragging Hi leftward clips the highlights to white; dragging Mid (the gamma handle between them) brightens or darkens midtones non-linearly. An <b>Auto levels</b> button sets Lo and Hi to the 1st and 99th percentile of the image brightness distribution, which is a good starting point for most blots. Like Brightness/Contrast, Levels affects display only and has no effect on quantitation.</p>
             <p>Use the <b>Zoom</b> control below the canvas (–/+ buttons or a numeric input) to scale the canvas view from 10% to 200%. Zooming in makes it easier to inspect and adjust band boxes on dense blots. The zoom affects display only — all coordinates and measurements remain at full resolution.</p>
-            <p>Click and drag on the image to define a Region of Interest (ROI) that spans all the lanes and strips you want to analyze. Resize it by dragging any edge. If your original image is very large, use the <b>Crop image to ROI</b> button to permanently trim the image to just the ROI — this is only available before any antibody strips are defined, and is irreversible within the session. When drawing the ROI before cropping, leave a margin of empty blot space around the bands — you will need room outside the strip boundaries to place background subtraction boxes later.</p>
+            <p>Click and drag on the image to define a Region of Interest (ROI) that spans all the lanes and strips you want to analyze. Resize it by dragging any edge. If your original image is very large, use the <b>Crop image to ROI</b> button to permanently trim the image to just the ROI — this is only available before any antibody strips are defined, and is irreversible within the session. When drawing the ROI before cropping, leave a margin of empty blot space around the bands — you will need room outside the strip boundaries to place background subtraction boxes later. If your blot image includes <b>molecular weight marker lanes</b> on the left or right edge, try to crop the ROI so those marker columns are excluded — colored or very bright marker bands can interfere with automatic lane x-position detection in Step 3, causing boxes to shift toward the gel edges. After cropping, the <b>Draw ROI</b> panel collapses automatically so the <b>Next: Antibodies/Proteins</b> button is immediately visible — click the panel header to expand it again if needed.</p>
+            <p>At any step, a <b>← Back</b> button appears below the Next button, letting you return to the previous step to adjust the ROI, strips, or lane configuration. Going back to Step 1 clears the strip definitions so you can redraw the ROI freely; going back to Step 2 preserves the strip list but re-enters strip editing mode. Band box positions and lane assignments are preserved when moving between Step 2 and Step 3.</p>
 
             </div>
             <div style={{ border: '1px solid #334155', borderRadius: 8, padding: '14px 16px' }}>
@@ -2605,6 +2632,7 @@ export default function App() {
               <li>Keep strips <b>tight</b> — the narrower a strip, the less background noise is included in each lane's signal profile. Avoid including empty blot space or bands from adjacent antibodies.</li>
               <li>Leave some <b>empty blot space above or below each strip</b> (between strips or between a strip and the ROI edge). You will need this clear area to place background subtraction boxes once you enable background subtraction in Step 3.</li>
               <li>If two antibodies migrate at nearly the same molecular weight, their strips may overlap vertically — the app detects and measures each strip independently, so overlap is fine as long as the band signal for each antibody is actually in its assigned strip.</li>
+              <li>Keep strip boundaries <b>away from molecular weight marker lanes</b> on the left or right edge of the blot. Colored marker bands have very high contrast and can pull the automatic lane x-position detection toward the gel edges, misplacing boxes in the first or last lane. If you cannot exclude the markers via the ROI, make sure your strip's left and right edges sit inside the marker columns.</li>
               <li>Strip <b>colors</b> are assigned automatically in order. The color-coded flag at the top-left of each strip on the canvas identifies the antibody.</li>
             </ul>
 
@@ -2612,7 +2640,7 @@ export default function App() {
             <div style={{ border: '1px solid #334155', borderRadius: 8, padding: '14px 16px' }}>
             <p style={{ fontWeight: 700, color: '#7dd3fc', marginBottom: 8, marginTop: 0 }}>Step 3 — Label Lanes &amp; Quantitate</p>
             <p style={{ marginTop: 0 }}><b>Lanes</b> correspond to sample columns. Add lanes and assign each a label and optionally a concentration or time point. To temporarily exclude a lane without permanently deleting it, click its <b>×</b> button — the lane will become faint and be removed from all measurements and plots. Click <b>↩</b> to restore it at any time. Optionally, mark one lane per group as <b>CTRL</b> — the signal in every other lane will be divided by the ctrl lane's signal, yielding a normalized ratio. A ctrl lane always reports a value of 1.0. You can have multiple control groups if you have two independent experiments or time courses side by side on the same blot — designate one ctrl lane per group and each non-ctrl lane is normalized to the nearest ctrl. If no ctrl lane is designated, raw signals are reported without normalization.</p>
-            <p>Whenever at least one ctrl lane is designated, a <b>Series names</b> panel appears below the lane list. Each series corresponds to one ctrl group. Give each a meaningful name (e.g., "PLP", "Vehicle", "Treatment A"). For a single ctrl group the name is used as the <b>x-axis label</b> on scatter plots (shown as <em>Name (unit)</em>, e.g., "PLP (uM)"). If multiple ctrl groups are defined, the names appear in the plot legend when you use the <b>Show each series in its own plot</b> option. If you leave the series name blank and all lanes in a group share the same lane label, that label is used automatically as the x-axis name.</p>
+            <p>Whenever at least one ctrl lane is designated, a <b>Series names</b> panel appears below the lane list. Each series corresponds to one ctrl group. Give each a meaningful name (e.g., "PLP", "Vehicle", "Treatment A"). For a single ctrl group the name is used as the <b>x-axis label</b> on scatter plots (shown as <em>Name (unit)</em>, e.g., "PLP (uM)"). If multiple ctrl groups are defined, the names appear in the plot legend when you use the <b>Show each series in its own plot</b> option, and also appear as <b>group bracket labels above the relevant columns in bar charts</b> — a thin horizontal line with the series name is drawn above the ctrl lane and its associated treatment lanes in each bar chart. If you leave the series name blank and all lanes in a group share the same lane label, that label is used automatically as the x-axis name.</p>
             <p>Lanes are listed in physical left-to-right order by default. If your samples were run in a non-logical order on the gel (for example, a dose series that does not run low-to-high from left to right), use the <b>Reorder lanes</b> button to assign a custom display order. Each lane gets an editable number input — edit all the numbers freely, then click <b>Done reordering</b> to apply. The lane list, quantitation table, and bar charts will re-sort at that point. Use <b>Reset order</b> to return to physical left-to-right order at any time. To wipe all lanes and start the lane configuration over, use <b>Remove all lanes</b> — this clears every lane, band center, and approval for all strips.</p>
             <p><b>Important:</b> Lane reordering affects the data table and bar charts only. It has no effect on scatter plots. In scatter plots, each point is positioned on the x-axis by its assigned concentration or time value — not by its lane position — so a dose-response curve will always display correctly regardless of the physical order samples were run on the gel. If a lane has no concentration or time value assigned, scatter plot points fall back to being labeled by lane name.</p>
             <p>In the <b>Band Detection &amp; Approval</b> panel, click <b>Re-run autodetection</b> to automatically locate band centers within each strip/lane intersection. Here is how the detection works:</p>
@@ -2646,8 +2674,8 @@ export default function App() {
             <p><b>Where to place the Bg box:</b></p>
             <ul style={{ marginTop: 0, paddingLeft: 20 }}>
               <li>Place the box in a region with <b>no protein bands</b> — ideally at the same horizontal level as the bands (same membrane area, no lane bias) but vertically offset so there is no signal from the protein of interest.</li>
-              <li>The space <b>between strips</b> is usually the best location — it is on the same blot area as the lanes, reflects the local background level, and contains no specific signal. The app places the Bg box there by default.</li>
-              <li>If the strip occupies the full image height (no space between strips), the Bg box is placed inside the strip near the top edge — in that case, make sure to drag it to an area with no visible band signal.</li>
+              <li>The space <b>between strips</b> is usually the best location — it is on the same blot area as the lanes, reflects the local background level, and contains no specific signal.</li>
+              <li>When you enable background subtraction, the app places all Bg boxes <b>side by side, horizontally centered in the image</b>, as a convenient starting point. They will rarely be in the right place — always drag each one to an appropriate signal-free region before approving.</li>
               <li>Avoid placing the Bg box over lane edges, the membrane border, bubbles, dust, or any artifact that would make the background estimate unrepresentative.</li>
               <li>The Bg box measures a <b>single representative background value</b> for the whole strip. If your blot has spatially varying background across lanes, consider whether a single-box approach is appropriate, or whether you should adjust the strip boundaries to minimize background variation before quantitating.</li>
             </ul>
@@ -2660,7 +2688,7 @@ export default function App() {
             <p>Two global axis label fields sit below the plot options: <b>X label</b> and <b>Y label</b>. Leave them blank to let the app auto-derive labels (ligand name from lane labels + unit for X; "Signal / Control" for Y). Type a custom label to override the auto-derived value across all scatter plots at once. These fields are saved and restored with the .wba file.</p>
             <p>Each plot has <b>Axis overrides</b> inputs below it (Y min/max/ticks and X min/max/ticks). Leave them blank to let the app scale axes automatically. Enter a value to fix that axis limit or tick count — useful when you want consistent axis ranges across multiple antibody plots for comparison. Changes take effect immediately without re-running detection.</p>
             <p>Export individual plots using the buttons below each plot. <b>Export PNG</b> exports a raster image — use the scale selector (1× – 4×, default 3×) to control resolution; 3× gives a high-resolution image suitable for most uses. <b>Export SVG</b> exports a fully editable vector file that opens in Adobe Illustrator, Affinity Designer, or Inkscape — all lines, markers, axes, and text are individually selectable objects. The SVG also uses the same scale selector to set the coordinate space size. Both formats ask you to confirm a filename before downloading.</p>
-            <p>Below the plots, two quantitation tables are available: a full detailed table (raw totals, background-subtracted values, and final normalized signal per lane) and a simplified normalized-signal table. Each table has two export buttons:</p>
+            <p>Below the plots, two quantitation tables are available: a full detailed table (raw totals, background-subtracted values, and final normalized signal per lane) and a simplified normalized-signal table. Each table has a <b>lane number row</b> at the top of its header (1, 2, 3, …) above the lane label row, so you can always identify a column by its physical lane position. Column headers remain visible as you scroll down, and the antibody/strip name column remains visible as you scroll right — both are fixed (sticky) regardless of how wide or tall the table is. Each table has two export buttons:</p>
             <ul style={{ marginTop: 0, paddingLeft: 20 }}>
               <li><b>Export Wide CSV</b> — a standard spreadsheet table with one row per antibody (or per antibody × metric in the detailed table). Column headers are the lane label combined with the concentration and unit (e.g. <em>FBP 0 uM</em>, <em>FBP 1 uM</em>, …), or just the label if no concentration is set, or <em>Lane N</em> as a fallback. This format is easy to read and edit in Excel.</li>
               <li><b>Export Tidy CSV</b> — a long-format table with one row per antibody × lane observation. Each piece of metadata (lane number, label, concentration, unit) is a separate column, and the measured value is in the final column. This format is preferred for downstream analysis in Python, R, or AI-assisted data processing, since every row is self-describing and column names are fixed regardless of the number of lanes.</li>
@@ -2699,6 +2727,15 @@ export default function App() {
             <div style={{ border: '1px solid #334155', borderRadius: 8, padding: '14px 16px' }}>
             <p style={{ fontWeight: 700, color: '#7dd3fc', marginBottom: 8, marginTop: 0 }}>Version History</p>
             <div style={{ borderLeft: '2px solid #334155', paddingLeft: 16 }}>
+              <p style={{ margin: '0 0 4px 0', fontWeight: 600, color: '#e2e8f0' }}>v1.3 <span style={{ fontWeight: 400, color: '#64748b', fontSize: 12 }}>— June 2026</span></p>
+              <ul style={{ marginTop: 4, marginBottom: 12, paddingLeft: 20, color: '#94a3b8', fontSize: 12 }}>
+                <li>Back navigation: ← Back button at each step to return to the previous step without losing work</li>
+                <li>Draw ROI panel now opens automatically when an image is loaded, and collapses after cropping</li>
+                <li>Series names now appear as group bracket labels above bar chart columns</li>
+                <li>Background subtraction boxes now placed side by side, horizontally centered in the image, as a starting point</li>
+                <li>Inactive strip outlines are now more visible on the canvas</li>
+                <li>Bug fix: background boxes with many strips no longer placed outside the visible image area</li>
+              </ul>
               <p style={{ margin: '0 0 4px 0', fontWeight: 600, color: '#e2e8f0' }}>v1.2 <span style={{ fontWeight: 400, color: '#64748b', fontSize: 12 }}>— April 2026</span></p>
               <ul style={{ marginTop: 4, marginBottom: 12, paddingLeft: 20, color: '#94a3b8', fontSize: 12 }}>
                 <li>Step-by-step guided sidebar: each step has a numbered bordered panel with a contextual hint</li>
@@ -2867,7 +2904,7 @@ export default function App() {
           {step === 1 && (
             <div style={{ border: '1px solid #334155', borderRadius: 10, padding: 10, display: 'flex', flexDirection: 'column', gap: 10 }}>
               <StepGuide step={step} imgSrc={imgSrc} roi={roi} strips={strips} lanes={lanes} allApproved={allApproved} />
-              <SideSection title="Upload Image">
+              <SideSection title="Upload Image" collapsible forceCollapsed={!!imgSrc}>
                 {isMobile ? (
                   /* Mobile: fully visible native input — the only reliable approach on iOS Safari */
                   <div style={{ border: '2px dashed #475569', borderRadius: 8, padding: 12 }}>
@@ -2898,13 +2935,13 @@ export default function App() {
                 )}
               </SideSection>
               {imgSrc && (
-                <SideSection title="Draw ROI">
+                <SideSection title="Draw ROI" collapsible forceCollapsed={roiWasCropped}>
                   <p style={{ fontSize: 10, color: '#94a3b8', lineHeight: 1.5, marginBottom: 6 }}>
                     Draw a rectangle that encloses all the bands you want to analyze — top to bottom across all antibody strips, and left to right across all lanes. You will divide this region into individual strips (one per antibody) in the next step. Once placed, drag the handles at the midpoint of each edge to resize the ROI, or use the arrow keys to nudge it. If your original image is large, you can crop it to the ROI to make the canvas easier to work with.
                   </p>
                   {roi ? (<>
                     <div style={{ fontSize: 11, color: '#22d3ee', marginBottom: 8 }}>ROI: {Math.round(roi.w)} × {Math.round(roi.h)} px</div>
-                    <button onClick={() => setRoi(null)} style={{ ...btnSmall, marginBottom: 6, width: '100%' }}>Redraw ROI</button>
+                    <button onClick={() => { setRoi(null); setRoiWasCropped(false) }} style={{ ...btnSmall, marginBottom: 6, width: '100%' }}>Redraw ROI</button>
                     {strips.length === 0 && (
                       <div style={{ marginBottom: 6 }}>
                         <button onClick={cropToROI} style={{ ...btnSmall, width: '100%', background: '#431407', color: '#fb923c', border: '1px solid #7c2d12' }}>
@@ -2921,7 +2958,23 @@ export default function App() {
             </div>
           )}
           {step === 1 && roi && (
-            <button onClick={() => setStep(2)} style={{ ...btnPrimary, width: '100%' }}>Next: Antibodies/Proteins →</button>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+              <button onClick={() => setStep(2)} style={{ ...btnPrimary, width: '100%' }}>Next: Antibodies/Proteins →</button>
+              <button onClick={() => {
+                if (preCropSnapshot) {
+                  loadedImgRef.current = preCropSnapshot.loadedImg
+                  setImgSrc(preCropSnapshot.imgSrc)
+                  setRawChannelR(preCropSnapshot.rawChannelR)
+                  setRawChannelG(preCropSnapshot.rawChannelG)
+                  setRawChannelB(preCropSnapshot.rawChannelB)
+                  setRawPixelW(preCropSnapshot.rawPixelW); setRawPixelH(preCropSnapshot.rawPixelH)
+                  setImgW(preCropSnapshot.imgW); setImgH(preCropSnapshot.imgH)
+                  if (preCropSnapshot.stackImages.length > 0) setStackImages(preCropSnapshot.stackImages)
+                  setPreCropSnapshot(null)
+                }
+                setRoi(null); setRoiWasCropped(false); setStrips([])
+              }} style={{ ...btnSmall, width: '100%', padding: '6px 12px' }}>← Back: Redraw ROI</button>
+            </div>
           )}
 
           {imgSrc && (
@@ -3052,8 +3105,16 @@ export default function App() {
               </SideSection>
             </div>
           )}
-          {step === 2 && strips.length > 0 && (
-            <button onClick={() => setStep(3)} style={{ ...btnPrimary, width: '100%' }}>Next: Lanes →</button>
+          {step === 2 && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+              {strips.length > 0 && (
+                <button onClick={() => setStep(3)} style={{ ...btnPrimary, width: '100%' }}>Next: Lanes →</button>
+              )}
+              <button onClick={() => { setStep(1); setStrips([]) }} style={{ ...btnSmall, width: '100%', padding: '6px 12px' }}>← Back: Image / ROI</button>
+            </div>
+          )}
+          {step === 3 && (
+            <button onClick={() => setStep(2)} style={{ ...btnSmall, width: '100%', padding: '6px 12px' }}>← Back: Antibodies / Proteins</button>
           )}
 
           {step === 3 && (
@@ -3737,6 +3798,12 @@ export default function App() {
                         signals={sigs}
                         width={plotW}
                         axisSettings={ax}
+                        seriesList={seriesList}
+                        ctrlOrderMap={(() => {
+                          const m = new Map<string, number>()
+                          lanes.filter(l => l.isNormRef).forEach((l, i) => m.set(l.id, i))
+                          return m
+                        })()}
                       />
                     )}
                     {/* Axis controls */}
@@ -3902,9 +3969,9 @@ function computeFit(
 
 // ─── Bar plot per strip ───────────────────────────────────────────────────────
 
-function BarPlot({ strip, activeLanes, signals, width, axisSettings }: {
+function BarPlot({ strip, activeLanes, signals, width, axisSettings, seriesList, ctrlOrderMap }: {
   strip: Strip; activeLanes: Lane[]; signals: number[]; width: number
-  axisSettings: PlotAxisSettings
+  axisSettings: PlotAxisSettings; seriesList?: Series[]; ctrlOrderMap?: Map<string, number>
 }) {
   const experimentName = React.useContext(ExperimentNameContext)
   const divRef = useRef<HTMLDivElement>(null)
@@ -3948,6 +4015,49 @@ function BarPlot({ strip, activeLanes, signals, width, axisSettings }: {
     // Color bars: control = muted, others = strip color
     const barColors = activeLanes.map(l =>
       l.isNormRef ? '#475569' : strip.color)
+
+    // Series group labels: thin line + name above the relevant columns
+    const hasSeriesNames = (seriesList ?? []).some(s => s.name.trim())
+    const seriesShapes: object[] = []
+    const seriesAnnotations: object[] = []
+    if (hasSeriesNames) {
+      // Build groups from visual position of ctrl lanes in activeLanes.
+      // Use ctrlOrderMap to get each ctrl lane's index among ALL ctrl lanes
+      // (including silenced ones) so seriesList names stay correctly aligned.
+      const groups: { ctrlOrder: number; indices: number[] }[] = []
+      let cur: { ctrlOrder: number; indices: number[] } | null = null
+      activeLanes.forEach((l, i) => {
+        if (l.isNormRef) {
+          if (cur) groups.push(cur)
+          const order = ctrlOrderMap?.get(l.id) ?? groups.length
+          cur = { ctrlOrder: order, indices: [i] }
+        } else if (cur) {
+          cur.indices.push(i)
+        }
+      })
+      if (cur) groups.push(cur)
+
+      for (const { ctrlOrder, indices } of groups) {
+        const name = seriesList?.[ctrlOrder]?.name?.trim() ?? ''
+        if (!name) continue
+        const idxs = indices
+        const x0 = Math.min(...idxs) - 0.4
+        const x1 = Math.max(...idxs) + 0.4
+        seriesShapes.push({
+          type: 'line', xref: 'x', yref: 'paper',
+          x0, x1, y0: 1.04, y1: 1.04,
+          line: { color: '#64748b', width: 1 },
+        })
+        seriesAnnotations.push({
+          xref: 'x', yref: 'paper',
+          x: (x0 + x1) / 2, y: 1.07,
+          text: name, showarrow: false,
+          font: { size: 8, color: '#94a3b8' },
+          xanchor: 'center', yanchor: 'bottom',
+        })
+      }
+    }
+
     Plotly.react(divRef.current, [{
       x: xIndices,
       y: signals,
@@ -3957,7 +4067,7 @@ function BarPlot({ strip, activeLanes, signals, width, axisSettings }: {
     } as Plotly.Data], {
       width, height: 220,
       paper_bgcolor: '#1e293b', plot_bgcolor: '#1e293b', font: { color: '#e2e8f0', size: 10 },
-      margin: { t: 28, r: 8, b: 80, l: 52 },
+      margin: { t: hasSeriesNames ? 52 : 28, r: 8, b: 80, l: 52 },
       title: { text: experimentName ? `${experimentName} — ${strip.name}` : strip.name, font: { size: 12, color: strip.color } },
       xaxis: {
         tickmode: 'array', tickvals: xIndices, ticktext: tickText,
@@ -3969,8 +4079,10 @@ function BarPlot({ strip, activeLanes, signals, width, axisSettings }: {
         nticks: yNdiv ?? undefined, hoverformat: '.2f',
       },
       showlegend: false,
+      shapes: seriesShapes as any,
+      annotations: seriesAnnotations as any,
     }, { responsive: false, modeBarButtonsToRemove: ['toImage'] as any })
-  }, [strip, activeLanes, signals, width, axisSettings, experimentName])
+  }, [strip, activeLanes, signals, width, axisSettings, experimentName, seriesList, ctrlOrderMap])
 
   return (<>
     <div ref={divRef} style={{ width, height: 220 }} />
@@ -4844,10 +4956,22 @@ function DataTable({ strips, activeLanes, quantResults, imgFileName }: {
     padding: '6px 8px', borderRight: '1px solid #1e293b', textAlign: 'right',
     fontSize: 11, color: '#e2e8f0', whiteSpace: 'nowrap'
   }
-  const head: React.CSSProperties = {
-    ...cell, background: '#0f172a', color: '#94a3b8', fontSize: 10, fontWeight: 700,
-    textAlign: 'center', position: 'sticky', top: 0, zIndex: 1
+  const headBase: React.CSSProperties = {
+    padding: '6px 8px', borderRight: '1px solid #1e293b',
+    fontSize: 10, color: '#94a3b8', fontWeight: 700,
+    textAlign: 'center', background: '#0f172a', whiteSpace: 'nowrap'
   }
+  // h1 = lane-number row (top: 0), h2 = label row (top: 26px)
+  const h1 = (extra: React.CSSProperties = {}): React.CSSProperties =>
+    ({ ...headBase, position: 'sticky', top: 0, zIndex: 2, ...extra })
+  const h2 = (extra: React.CSSProperties = {}): React.CSSProperties =>
+    ({ ...headBase, position: 'sticky', top: 26, zIndex: 2, ...extra })
+  // corner cells are sticky both top and left
+  const corner1 = (extra: React.CSSProperties = {}): React.CSSProperties =>
+    ({ ...h1(), position: 'sticky', top: 0, left: 0, zIndex: 4, ...extra })
+  const corner2 = (extra: React.CSSProperties = {}): React.CSSProperties =>
+    ({ ...h2(), position: 'sticky', top: 26, left: 0, zIndex: 4, ...extra })
+
   const laneUnit = (l: Lane) => l.unit === 'custom' ? l.customUnit : l.unit
   const laneColHeader = (l: Lane, i: number) => {
     const u = laneUnit(l)
@@ -4893,66 +5017,83 @@ function DataTable({ strips, activeLanes, quantResults, imgFileName }: {
     return rows
   }
   return (
-    <div style={{ marginTop: 16, overflowX: 'auto', border: '1px solid #334155', borderRadius: 8, paddingBottom: 14 }}>
+    <div style={{ marginTop: 16, border: '1px solid #334155', borderRadius: 8, paddingBottom: 14 }}>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '6px 12px', borderBottom: '1px solid #334155' }}>
         <span style={{ fontSize: 10, fontWeight: 700, color: '#7dd3fc', textTransform: 'uppercase', letterSpacing: '0.07em' }}>Detailed Quantitation</span>
         <ExportCSV defaultFilename={experimentName ? `${experimentName}_quantitated_bands` : `${imgFileName}_quantitated_bands`} buildRowsWide={buildRowsWide} buildRowsTidy={buildRowsTidy} />
       </div>
-      <table style={{ borderCollapse: 'collapse', fontSize: 11, minWidth: '100%' }}>
-        <thead>
-          <tr>
-            <th style={{ ...head, textAlign: 'left', minWidth: 90 }}>Antibody</th>
-            <th style={{ ...head, minWidth: 80 }}>Metric</th>
-            <th style={{ ...head, minWidth: 70 }}>Background</th>
-            {activeLanes.map((lane, i) => (
-              <th key={i} style={{ ...head, minWidth: 70 }}>
-                {lane.label || `Lane ${i + 1}`}
-                {lane.concentration !== null && (
-                  <><br /><span style={{ fontWeight: 400, color: '#64748b' }}>{lane.concentration} {lane.unit}</span></>
-                )}
-              </th>
-            ))}
-          </tr>
-        </thead>
-        <tbody>
-          {strips.map((strip, si) => {
-            const qr = quantResults.get(strip.id)
-            const rowBg = si % 2 === 0 ? '#1e293b' : '#172033'
-            return (
-              <React.Fragment key={strip.id}>
-                {/* Row 1: raw total intensity */}
-                <tr style={{ background: rowBg }}>
-                  <td rowSpan={3} style={{ ...cell, textAlign: 'left', color: strip.color, fontWeight: 700, borderRight: `2px solid ${strip.color}`, verticalAlign: 'middle' }}>{strip.name}</td>
-                  <td style={{ ...cell, color: '#94a3b8', fontSize: 10, textAlign: 'left' }}>Raw total intensity</td>
-                  <td style={{ ...cell, color: '#94a3b8' }}>{qr && qr.bgTotal > 0 ? qr.bgTotal.toFixed(0) : '—'}</td>
-                  {qr ? qr.rawTotals.map((v, i) => <td key={i} style={cell}>{v.toFixed(0)}</td>)
-                    : activeLanes.map((_, i) => <td key={i} style={cell}>—</td>)}
-                </tr>
-                {/* Row 2: background-subtracted values */}
-                <tr style={{ background: rowBg }}>
-                  <td style={{ ...cell, color: '#94a3b8', fontSize: 10, textAlign: 'left' }}>After background sub</td>
-                  <td style={{ ...cell, color: '#64748b' }}>—</td>
-                  {qr ? qr.bgSubValues.map((v, i) => <td key={i} style={{ ...cell, color: '#fcd34d' }}>{v >= 10 ? v.toFixed(0) : v.toFixed(1)}</td>)
-                    : activeLanes.map((_, i) => <td key={i} style={cell}>—</td>)}
-                </tr>
-                {/* Row 3: normalized signal */}
-                <tr style={{ background: rowBg }}>
-                  <td style={{ ...cell, color: '#94a3b8', fontSize: 10, textAlign: 'left' }}>
-                    {lcStrip && !strip.isLoadingCtrl
-                      ? <span>Signal <span style={{ color: '#34d399', fontSize: 9 }}>(÷{lcStrip.name}/ctrl)</span></span>
-                      : activeLanes.some(l => l.isNormRef)
-                        ? 'Signal (normalized)'
-                        : <span style={{ color: '#f59e0b' }}>Signal <span style={{ fontSize: 9 }}>(no ctrl lane)</span></span>}
-                  </td>
-                  <td style={{ ...cell, color: '#64748b' }}>—</td>
-                  {qr ? qr.signals.map((v, i) => <td key={i} style={{ ...cell, color: '#86efac' }}>{v.toFixed(3)}</td>)
-                    : activeLanes.map((_, i) => <td key={i} style={cell}>—</td>)}
-                </tr>
-              </React.Fragment>
-            )
-          })}
-        </tbody>
-      </table>
+      <div style={{ overflowX: 'auto', overflowY: 'auto', maxHeight: 200 }}>
+        <table style={{ borderCollapse: 'collapse', fontSize: 11, minWidth: '100%' }}>
+          <thead>
+            {/* Row 1: lane numbers */}
+            <tr>
+              <th style={corner1({ textAlign: 'left', minWidth: 90, color: '#475569', fontSize: 9 })}></th>
+              <th style={h1({ minWidth: 80, color: '#475569', fontSize: 9 })}></th>
+              <th style={h1({ minWidth: 70, color: '#475569', fontSize: 9 })}>Bg</th>
+              {activeLanes.map((_, i) => (
+                <th key={i} style={h1({ minWidth: 70, color: '#64748b' })}>{i + 1}</th>
+              ))}
+            </tr>
+            {/* Row 2: lane labels */}
+            <tr>
+              <th style={corner2({ textAlign: 'left', minWidth: 90 })}>Antibody</th>
+              <th style={h2({ minWidth: 80 })}>Metric</th>
+              <th style={h2({ minWidth: 70 })}>Background</th>
+              {activeLanes.map((lane, i) => (
+                <th key={i} style={h2({ minWidth: 70 })}>
+                  {lane.label || `Lane ${i + 1}`}
+                  {lane.concentration !== null && (
+                    <><br /><span style={{ fontWeight: 400, color: '#64748b' }}>{lane.concentration} {lane.unit}</span></>
+                  )}
+                </th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {strips.map((strip, si) => {
+              const qr = quantResults.get(strip.id)
+              const rowBg = si % 2 === 0 ? '#1e293b' : '#172033'
+              const stickyCell: React.CSSProperties = {
+                ...cell, textAlign: 'left', color: strip.color, fontWeight: 700,
+                borderRight: `2px solid ${strip.color}`, verticalAlign: 'middle',
+                position: 'sticky', left: 0, zIndex: 1, background: rowBg
+              }
+              return (
+                <React.Fragment key={strip.id}>
+                  {/* Row 1: raw total intensity */}
+                  <tr style={{ background: rowBg }}>
+                    <td rowSpan={3} style={stickyCell}>{strip.name}</td>
+                    <td style={{ ...cell, color: '#94a3b8', fontSize: 10, textAlign: 'left' }}>Raw total intensity</td>
+                    <td style={{ ...cell, color: '#94a3b8' }}>{qr && qr.bgTotal > 0 ? qr.bgTotal.toFixed(0) : '—'}</td>
+                    {qr ? qr.rawTotals.map((v, i) => <td key={i} style={cell}>{v.toFixed(0)}</td>)
+                      : activeLanes.map((_, i) => <td key={i} style={cell}>—</td>)}
+                  </tr>
+                  {/* Row 2: background-subtracted values */}
+                  <tr style={{ background: rowBg }}>
+                    <td style={{ ...cell, color: '#94a3b8', fontSize: 10, textAlign: 'left' }}>After background sub</td>
+                    <td style={{ ...cell, color: '#64748b' }}>—</td>
+                    {qr ? qr.bgSubValues.map((v, i) => <td key={i} style={{ ...cell, color: '#fcd34d' }}>{v >= 10 ? v.toFixed(0) : v.toFixed(1)}</td>)
+                      : activeLanes.map((_, i) => <td key={i} style={cell}>—</td>)}
+                  </tr>
+                  {/* Row 3: normalized signal */}
+                  <tr style={{ background: rowBg }}>
+                    <td style={{ ...cell, color: '#94a3b8', fontSize: 10, textAlign: 'left' }}>
+                      {lcStrip && !strip.isLoadingCtrl
+                        ? <span>Signal <span style={{ color: '#34d399', fontSize: 9 }}>(÷{lcStrip.name}/ctrl)</span></span>
+                        : activeLanes.some(l => l.isNormRef)
+                          ? 'Signal (normalized)'
+                          : <span style={{ color: '#f59e0b' }}>Signal <span style={{ fontSize: 9 }}>(no ctrl lane)</span></span>}
+                    </td>
+                    <td style={{ ...cell, color: '#64748b' }}>—</td>
+                    {qr ? qr.signals.map((v, i) => <td key={i} style={{ ...cell, color: '#86efac' }}>{v.toFixed(3)}</td>)
+                      : activeLanes.map((_, i) => <td key={i} style={cell}>—</td>)}
+                  </tr>
+                </React.Fragment>
+              )
+            })}
+          </tbody>
+        </table>
+      </div>
     </div>
   )
 }
@@ -4968,10 +5109,20 @@ function SimpleTable({ strips, activeLanes, quantResults, imgFileName }: {
     padding: '7px 10px', borderRight: '1px solid #1e293b', textAlign: 'right',
     fontSize: 11, color: '#86efac', whiteSpace: 'nowrap'
   }
-  const head: React.CSSProperties = {
-    ...cell, background: '#0f172a', color: '#94a3b8', fontSize: 10, fontWeight: 700,
-    textAlign: 'center', position: 'sticky', top: 0, zIndex: 1
+  const headBase: React.CSSProperties = {
+    padding: '6px 8px', borderRight: '1px solid #1e293b',
+    fontSize: 10, color: '#94a3b8', fontWeight: 700,
+    textAlign: 'center', background: '#0f172a', whiteSpace: 'nowrap'
   }
+  const h1 = (extra: React.CSSProperties = {}): React.CSSProperties =>
+    ({ ...headBase, position: 'sticky', top: 0, zIndex: 2, ...extra })
+  const h2 = (extra: React.CSSProperties = {}): React.CSSProperties =>
+    ({ ...headBase, position: 'sticky', top: 26, zIndex: 2, ...extra })
+  const corner1 = (extra: React.CSSProperties = {}): React.CSSProperties =>
+    ({ ...h1(), position: 'sticky', top: 0, left: 0, zIndex: 4, ...extra })
+  const corner2 = (extra: React.CSSProperties = {}): React.CSSProperties =>
+    ({ ...h2(), position: 'sticky', top: 26, left: 0, zIndex: 4, ...extra })
+
   const laneUnit = (l: Lane) => l.unit === 'custom' ? l.customUnit : l.unit
   const laneColHeader = (l: Lane, i: number) => {
     const u = laneUnit(l)
@@ -5007,7 +5158,7 @@ function SimpleTable({ strips, activeLanes, quantResults, imgFileName }: {
     return rows
   }
   return (
-    <div style={{ marginTop: 20, overflowX: 'auto', border: '1px solid #334155', borderRadius: 8, paddingBottom: 14 }}>
+    <div style={{ marginTop: 20, border: '1px solid #334155', borderRadius: 8, paddingBottom: 14 }}>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '6px 12px', borderBottom: '1px solid #334155' }}>
         <span style={{ fontSize: 10, fontWeight: 700, color: '#7dd3fc', textTransform: 'uppercase', letterSpacing: '0.07em' }}>
           Normalized Signals
@@ -5017,42 +5168,63 @@ function SimpleTable({ strips, activeLanes, quantResults, imgFileName }: {
         </span>
         <ExportCSV defaultFilename={experimentName ? `${experimentName}_quantitated_bands_normalized` : `${imgFileName}_quantitated_bands_normalized`} buildRowsWide={buildRowsWide} buildRowsTidy={buildRowsTidy} />
       </div>
-      <table style={{ borderCollapse: 'collapse', fontSize: 11, minWidth: '100%' }}>
-        <thead>
-          <tr>
-            <th style={{ ...head, textAlign: 'left', minWidth: 90 }}>Antibody</th>
-            {activeLanes.map((lane, i) => (
-              <th key={i} style={{ ...head, minWidth: 70 }}>
-                {lane.label || `Lane ${i + 1}`}
-                {lane.concentration !== null && (
-                  <><br /><span style={{ fontWeight: 400, color: '#64748b' }}>{lane.concentration} {lane.unit}</span></>
-                )}
-              </th>
-            ))}
-          </tr>
-        </thead>
-        <tbody>
-          {strips.map((strip, si) => {
-            const qr = quantResults.get(strip.id)
-            return (
-              <tr key={strip.id} style={{ background: si % 2 === 0 ? '#1e293b' : '#172033' }}>
-                <td style={{ ...cell, textAlign: 'left', color: strip.color, fontWeight: 700, borderRight: `2px solid ${strip.color}` }}>
-                  {strip.name}
-                </td>
-                {qr ? qr.signals.map((v, i) => (
-                  <td key={i} style={cell}>{v.toFixed(3)}</td>
-                )) : activeLanes.map((_, i) => <td key={i} style={cell}>—</td>)}
-              </tr>
-            )
-          })}
-        </tbody>
-      </table>
+      <div style={{ overflowX: 'auto', overflowY: 'auto', maxHeight: 160 }}>
+        <table style={{ borderCollapse: 'collapse', fontSize: 11, minWidth: '100%' }}>
+          <thead>
+            {/* Row 1: lane numbers */}
+            <tr>
+              <th style={corner1({ textAlign: 'left', minWidth: 90, color: '#475569', fontSize: 9 })}></th>
+              {activeLanes.map((_, i) => (
+                <th key={i} style={h1({ minWidth: 70, color: '#64748b' })}>{i + 1}</th>
+              ))}
+            </tr>
+            {/* Row 2: lane labels */}
+            <tr>
+              <th style={corner2({ textAlign: 'left', minWidth: 90 })}>Antibody</th>
+              {activeLanes.map((lane, i) => (
+                <th key={i} style={h2({ minWidth: 70 })}>
+                  {lane.label || `Lane ${i + 1}`}
+                  {lane.concentration !== null && (
+                    <><br /><span style={{ fontWeight: 400, color: '#64748b' }}>{lane.concentration} {lane.unit}</span></>
+                  )}
+                </th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {strips.map((strip, si) => {
+              const rowBg = si % 2 === 0 ? '#1e293b' : '#172033'
+              const qr = quantResults.get(strip.id)
+              return (
+                <tr key={strip.id} style={{ background: rowBg }}>
+                  <td style={{
+                    ...cell, textAlign: 'left', color: strip.color, fontWeight: 700,
+                    borderRight: `2px solid ${strip.color}`,
+                    position: 'sticky', left: 0, zIndex: 1, background: rowBg
+                  }}>
+                    {strip.name}
+                  </td>
+                  {qr ? qr.signals.map((v, i) => (
+                    <td key={i} style={cell}>{v.toFixed(3)}</td>
+                  )) : activeLanes.map((_, i) => <td key={i} style={cell}>—</td>)}
+                </tr>
+              )
+            })}
+          </tbody>
+        </table>
+      </div>
     </div>
   )
 }
 
-function SideSection({ title, children, collapsible, defaultCollapsed, optional }: { title: React.ReactNode; children: React.ReactNode; collapsible?: boolean; defaultCollapsed?: boolean; optional?: boolean }) {
+function SideSection({ title, children, collapsible, defaultCollapsed, optional, forceCollapsed }: { title: React.ReactNode; children: React.ReactNode; collapsible?: boolean; defaultCollapsed?: boolean; optional?: boolean; forceCollapsed?: boolean }) {
   const [collapsed, setCollapsed] = useState(defaultCollapsed ?? false)
+  const prevForce = React.useRef(false)
+  React.useEffect(() => {
+    if (forceCollapsed && !prevForce.current) setCollapsed(true)
+    if (!forceCollapsed && prevForce.current) setCollapsed(false)
+    prevForce.current = forceCollapsed ?? false
+  }, [forceCollapsed])
   return (
     <div style={{ background: '#1e293b', borderRadius: 8, padding: '12px 14px', border: '1px solid #334155' }}>
       <div
