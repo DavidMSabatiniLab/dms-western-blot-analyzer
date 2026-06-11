@@ -846,7 +846,8 @@ export default function App() {
   const [channelMode, setChannelMode] = useState<ChannelMode>('avg')
   const [invertSignal, setInvertSignal] = useState(true)  // true = dark bands on light background
   const [uploadError, setUploadError] = useState<string | null>(null)
-  const [uploadDebug, setUploadDebug] = useState<string[]>([])
+  const mobileFileInputRef = useRef<HTMLInputElement>(null)
+  const mobileUploadHandlerRef = useRef<() => void>(() => {})
   const [roiWasCropped, setRoiWasCropped] = useState(false)
   const [preCropSnapshot, setPreCropSnapshot] = useState<{
     imgSrc: string; loadedImg: HTMLImageElement | HTMLCanvasElement
@@ -865,6 +866,11 @@ export default function App() {
 
   const [step, setStep] = useState<Step>(1)
   const [isMobile, setIsMobile] = useState(() => window.innerWidth < 768)
+  useEffect(() => {
+    const onResize = () => setIsMobile(window.innerWidth < 768)
+    window.addEventListener('resize', onResize)
+    return () => window.removeEventListener('resize', onResize)
+  }, [])
   const [mobileTab, setMobileTab] = useState<'sidebar' | 'canvas' | 'plots'>('sidebar')
   const [roi, setRoi] = useState<ROI | null>(null)
   const [antibodyInput, setAntibodyInput] = useState('')
@@ -1194,6 +1200,32 @@ export default function App() {
     }
   }
 
+  // Mobile: update the handler ref every render so the native listener never has a stale closure
+  mobileUploadHandlerRef.current = async () => {
+    const input = mobileFileInputRef.current
+    const files = input?.files
+    if (!files || !files.length) return
+    const file = files[0]
+    setUploadError(null)
+    try {
+      const images = await buildStackImages(file)
+      freshLoad(images)
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      setUploadError(msg)
+    }
+  }
+
+  // Attach native change listener to the always-mounted file input.
+  // This fires reliably on iOS Safari regardless of React synthetic event delegation.
+  useEffect(() => {
+    const input = mobileFileInputRef.current
+    if (!input) return
+    const handler = () => mobileUploadHandlerRef.current()
+    input.addEventListener('change', handler)
+    return () => input.removeEventListener('change', handler)
+  }, [])
+
   // Upload handler — supports selecting multiple files at once (loaded as a stack).
   const handleUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     // Convert FileList to Array BEFORE clearing the input — clearing the input
@@ -1202,15 +1234,12 @@ export default function App() {
     // Do NOT reset e.target.value on mobile — iOS Safari invalidates File objects
     // when the input is reset before the file has been read, causing silent failure.
     if (!isMobile) e.target.value = ''
-    if (isMobile) setUploadDebug([`onChange fired — ${fileArr.length} file(s) detected`])
-    if (!fileArr.length) { if (isMobile) setUploadDebug(d => [...d, 'No files in FileList — exiting']); return }
+    if (!fileArr.length) return
     setUploadError(null)
     try {
       const allImages: StackImage[] = []
       for (const file of fileArr) {
-        if (isMobile) setUploadDebug(d => [...d, `Reading: ${file.name} (${file.type}, ${file.size} bytes)`])
         allImages.push(...(await buildStackImages(file)))
-        if (isMobile) setUploadDebug(d => [...d, `buildStackImages done for ${file.name}`])
       }
       if (!allImages.length) return
       // Validate: all images in a multi-file load must have the same dimensions
@@ -1227,13 +1256,10 @@ export default function App() {
           return
         }
       }
-      if (isMobile) setUploadDebug(d => [...d, `Calling freshLoad with ${allImages.length} image(s)`])
       freshLoad(allImages)
-      if (isMobile) setUploadDebug(d => [...d, 'freshLoad complete — image should appear'])
     } catch (err) {
       console.error('[WB] load error:', err)
       const msg = err instanceof Error ? err.message : String(err)
-      if (isMobile) setUploadDebug(d => [...d, `ERROR: ${msg}`])
       setUploadError(msg)
     }
   }
@@ -2576,7 +2602,18 @@ export default function App() {
 
   return (
     <ExperimentNameContext.Provider value={experimentName}>
-    <div style={{ height: '100vh', background: '#0f172a', color: '#e2e8f0', fontFamily: 'system-ui, sans-serif', display: 'flex', flexDirection: 'column' }}>
+    <div style={{ height: '100dvh', background: '#0f172a', color: '#e2e8f0', fontFamily: 'system-ui, sans-serif', display: 'flex', flexDirection: 'column' }}>
+
+      {/* Always-mounted file input — never inside a collapsible section.
+          iOS Safari requires the element to be stable in the DOM from tap to change event. */}
+      <input
+        ref={mobileFileInputRef}
+        type="file"
+        accept="image/*,.pdf,.tif,.tiff"
+        style={{ position: 'absolute', width: 0, height: 0, opacity: 0, pointerEvents: 'none' }}
+        tabIndex={-1}
+        aria-hidden="true"
+      />
 
       {saveModalOpen && (
         <div onClick={() => setSaveModalOpen(false)} style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.6)', zIndex: 1000, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
@@ -2909,7 +2946,7 @@ export default function App() {
       <div style={{ display: 'flex', flex: 1, overflow: 'hidden', minHeight: 0 }}>
 
         {/* Sidebar */}
-        <div style={{ width: isMobile ? '100%' : 265, flexShrink: 0, borderRight: isMobile ? 'none' : '1px solid #1e293b', padding: 14, overflowY: 'auto', display: isMobile && mobileTab !== 'sidebar' ? 'none' : 'flex', flexDirection: 'column', gap: 12 }}>
+        <div style={{ width: isMobile ? '100%' : 265, flexShrink: 0, borderRight: isMobile ? 'none' : '1px solid #1e293b', padding: 14, paddingBottom: isMobile ? 60 : 14, overflowY: 'auto', display: isMobile && mobileTab !== 'sidebar' ? 'none' : 'flex', flexDirection: 'column', gap: 12 }}>
 
           {/* Persistent stack indicator — visible across all steps */}
           {stackImages.length > 1 && (
@@ -2928,12 +2965,14 @@ export default function App() {
               <StepGuide step={step} imgSrc={imgSrc} roi={roi} strips={strips} lanes={lanes} allApproved={allApproved} />
               <SideSection title="Upload Image" collapsible forceCollapsed={!!imgSrc}>
                 {isMobile ? (
-                  /* Mobile: fully visible native input — the only reliable approach on iOS Safari */
-                  <div style={{ border: '2px dashed #475569', borderRadius: 8, padding: 12 }}>
-                    <div style={{ fontSize: 12, color: '#94a3b8', marginBottom: 8, textAlign: 'center' }}>Select western blot image (PNG / JPG / TIFF)</div>
-                    <input type="file" accept="image/*" onChange={handleUpload}
-                      style={{ display: 'block', width: '100%', fontSize: 14, color: '#94a3b8' }} />
-                  </div>
+                  /* Mobile: button triggers the always-mounted ref input via .click().
+                     This is the only approach that works reliably on iOS Safari —
+                     the input element must be stable in the DOM from tap to change event. */
+                  <button
+                    onClick={() => mobileFileInputRef.current?.click()}
+                    style={{ display: 'block', width: '100%', padding: '14px 10px', border: '2px dashed #475569', borderRadius: 8, textAlign: 'center', color: '#94a3b8', fontSize: 14, background: 'transparent', cursor: 'pointer' }}>
+                    Tap to select image
+                  </button>
                 ) : (
                   <label style={{ display: 'block', cursor: 'pointer', padding: 10, border: '2px dashed #475569', borderRadius: 8, textAlign: 'center', color: '#94a3b8', fontSize: 13 }}>
                     Click or drag · PNG / JPG / TIFF / PDF
@@ -2942,13 +2981,6 @@ export default function App() {
                   </label>
                 )}
                 {uploadError && <div style={{ fontSize: 11, color: '#f87171', marginTop: 5, wordBreak: 'break-word' }}>{uploadError}</div>}
-                {isMobile && uploadDebug.length > 0 && (
-                  <div style={{ marginTop: 8, padding: '6px 8px', background: '#0f172a', borderRadius: 6, border: '1px solid #334155' }}>
-                    {uploadDebug.map((msg, i) => (
-                      <div key={i} style={{ fontSize: 10, color: '#fbbf24', fontFamily: 'monospace', lineHeight: 1.6 }}>{msg}</div>
-                    ))}
-                  </div>
-                )}
                 {imgSrc && <div style={{ fontSize: 11, color: '#22d3ee', marginTop: 5 }}>{imgW}×{imgH} px</div>}
                 {/* Add more images to an existing stack — desktop only */}
                 {imgSrc && !isMobile && (
@@ -3449,7 +3481,7 @@ export default function App() {
         </div>
 
         {/* Canvas + Spreadsheet */}
-        <div ref={containerRef} style={{ flex: 1, overflowY: 'auto', padding: 16, minWidth: 0, position: 'relative', display: isMobile && mobileTab !== 'canvas' ? 'none' : undefined }}>
+        <div ref={containerRef} style={{ flex: 1, overflowY: 'auto', padding: 16, paddingBottom: isMobile ? 60 : 16, minWidth: 0, position: 'relative', display: isMobile && mobileTab !== 'canvas' ? 'none' : undefined }}>
           {/* Hidden zero-height div for stable width measurement, unaffected by canvas overflow */}
           <div ref={measureRef} style={{ position: 'absolute', top: 0, left: 0, right: 0, height: 0, pointerEvents: 'none' }} />
           {/* Canvas + stack nav — sticky so image stays visible while tables scroll below */}
@@ -3690,7 +3722,7 @@ export default function App() {
         </div>
 
         {/* Plots */}
-        <div style={{ width: isMobile ? '100%' : (plotsExpanded ? 500 : 310), flexShrink: 0, borderLeft: isMobile ? 'none' : '1px solid #1e293b', display: isMobile && mobileTab !== 'plots' ? 'none' : 'flex', flexDirection: 'column', transition: 'width 0.2s', minHeight: 0 }}>
+        <div style={{ width: isMobile ? '100%' : (plotsExpanded ? 500 : 310), flexShrink: 0, borderLeft: isMobile ? 'none' : '1px solid #1e293b', display: isMobile && mobileTab !== 'plots' ? 'none' : 'flex', flexDirection: 'column', transition: 'width 0.2s', minHeight: 0, paddingBottom: isMobile ? 60 : 0 }}>
           <div style={{ padding: '8px 12px', borderBottom: '1px solid #1e293b', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
             <span style={{ display: 'flex', alignItems: 'baseline', gap: 6 }}>
               <span style={{ fontSize: 12, fontWeight: 600, color: '#7dd3fc' }}>Plot Preview</span>
@@ -3884,9 +3916,9 @@ export default function App() {
 
       </div>
 
-      {/* Mobile tab bar */}
+      {/* Mobile tab bar — fixed at bottom so it's always visible */}
       {isMobile && (
-        <div style={{ display: 'flex', borderTop: '1px solid #1e293b', background: '#0f172a', flexShrink: 0 }}>
+        <div style={{ display: 'flex', borderTop: '1px solid #1e293b', background: '#0f172a', flexShrink: 0, position: 'fixed', bottom: 0, left: 0, right: 0, zIndex: 100 }}>
           {([
             { id: 'sidebar', label: 'Sidebar' },
             { id: 'canvas',  label: 'Canvas' },
