@@ -738,49 +738,61 @@ async function buildStackImages(file: File): Promise<StackImage[]> {
     return result
   }
 
-  // PNG / JPG — wrap img.onload in a Promise
+  // PNG / JPG — use FileReader to get a stable data URL before decoding.
+  // URL.createObjectURL can fail silently on iOS Safari when loading photos
+  // from the photo library (security restrictions on blob URLs + getImageData).
+  // FileReader.readAsDataURL is the reliable cross-platform approach.
   return new Promise((resolve, reject) => {
-    const url = URL.createObjectURL(file)
-    const img = new Image()
-    img.onload = () => {
+    const reader = new FileReader()
+    reader.onerror = () => reject(new Error('Could not read image file'))
+    reader.onload = (readerEvent) => {
       try {
-        const w = img.naturalWidth, h = img.naturalHeight
-        if (!w || !h) { reject(new Error('Image loaded but has zero dimensions')); return }
-        // Downscale if image is too large for mobile canvas limits (max ~16MP)
-        const MAX_PX = 16_000_000
-        const scale = (w * h > MAX_PX) ? Math.sqrt(MAX_PX / (w * h)) : 1
-        const dw = Math.floor(w * scale), dh = Math.floor(h * scale)
-        const offCanvas = document.createElement('canvas')
-        offCanvas.width = dw; offCanvas.height = dh
-        const ctx = offCanvas.getContext('2d')
-        if (!ctx) { reject(new Error('Could not create canvas context — image may be too large for this device')); return }
-        ctx.drawImage(img, 0, 0, dw, dh)
-        const data = ctx.getImageData(0, 0, dw, dh).data
-        const r_ch = new Float32Array(dw * dh)
-        const g_ch = new Float32Array(dw * dh)
-        const b_ch = new Float32Array(dw * dh)
-        for (let i = 0; i < dw * dh; i++) {
-          r_ch[i] = data[i * 4] / 255
-          g_ch[i] = data[i * 4 + 1] / 255
-          b_ch[i] = data[i * 4 + 2] / 255
+        const dataUrl = readerEvent.target!.result as string
+        const img = new Image()
+        img.onload = () => {
+          try {
+            const w = img.naturalWidth, h = img.naturalHeight
+            if (!w || !h) { reject(new Error('Image loaded but has zero dimensions')); return }
+            // Downscale if image is too large for mobile canvas limits (max ~16MP)
+            const MAX_PX = 16_000_000
+            const scale = (w * h > MAX_PX) ? Math.sqrt(MAX_PX / (w * h)) : 1
+            const dw = Math.floor(w * scale), dh = Math.floor(h * scale)
+            const offCanvas = document.createElement('canvas')
+            offCanvas.width = dw; offCanvas.height = dh
+            const ctx = offCanvas.getContext('2d')
+            if (!ctx) { reject(new Error('Could not create canvas context — image may be too large for this device')); return }
+            ctx.drawImage(img, 0, 0, dw, dh)
+            const data = ctx.getImageData(0, 0, dw, dh).data
+            const r_ch = new Float32Array(dw * dh)
+            const g_ch = new Float32Array(dw * dh)
+            const b_ch = new Float32Array(dw * dh)
+            for (let i = 0; i < dw * dh; i++) {
+              r_ch[i] = data[i * 4] / 255
+              g_ch[i] = data[i * 4 + 1] / 255
+              b_ch[i] = data[i * 4 + 2] / 255
+            }
+            const r_sorted = Float32Array.from(r_ch).sort()
+            resolve([{
+              id: uid(),
+              fileName: baseName,
+              imgSrc: offCanvas.toDataURL(),
+              loadedImg: offCanvas,
+              rawChannelR: r_ch, rawChannelG: g_ch, rawChannelB: b_ch,
+              rawPixelW: dw, rawPixelH: dh,
+              bitDepth: 8, isColorImage: true,
+              medianBrightness: r_sorted[Math.floor(dw * dh * 0.5)],
+            }])
+          } catch (err) {
+            reject(err instanceof Error ? err : new Error(String(err)))
+          }
         }
-        const r_sorted = Float32Array.from(r_ch).sort()
-        resolve([{
-          id: uid(),
-          fileName: baseName,
-          imgSrc: url,
-          loadedImg: img,
-          rawChannelR: r_ch, rawChannelG: g_ch, rawChannelB: b_ch,
-          rawPixelW: dw, rawPixelH: dh,
-          bitDepth: 8, isColorImage: true,
-          medianBrightness: r_sorted[Math.floor(dw * dh * 0.5)],
-        }])
+        img.onerror = () => reject(new Error('Could not decode image — check that it is a valid PNG, JPG, or TIFF'))
+        img.src = dataUrl
       } catch (err) {
         reject(err instanceof Error ? err : new Error(String(err)))
       }
     }
-    img.onerror = () => reject(new Error('Could not load image — is it a valid PNG/JPG?'))
-    img.src = url
+    reader.readAsDataURL(file)
   })
 }
 
@@ -2826,10 +2838,10 @@ export default function App() {
         </div>
       ) : (
         /* ── Desktop header ── */
-        <div style={{ padding: '12px 20px', borderBottom: '1px solid #1e293b', display: 'flex', alignItems: 'center', gap: 16 }}>
-          <span style={{ fontSize: 17, fontWeight: 700, color: '#38bdf8', flexShrink: 0 }}>DMS Western Blot Analyzer <span style={{ fontWeight: 400, fontSize: 13, color: '#64748b' }}>{APP_VERSION}</span></span>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 2, flexShrink: 0 }}>
-            <span style={{ fontSize: 9, fontWeight: 600, color: '#7dd3fc', textTransform: 'uppercase', letterSpacing: '0.06em', paddingLeft: 4 }}>Experiment name/number</span>
+        <div style={{ padding: '8px 20px 8px', borderBottom: '1px solid #1e293b', display: 'flex', alignItems: 'flex-end', gap: 16 }}>
+          <span style={{ fontSize: 17, fontWeight: 700, color: '#38bdf8', flexShrink: 0, paddingBottom: 2 }}>DMS Western Blot Analyzer <span style={{ fontWeight: 400, fontSize: 13, color: '#64748b' }}>{APP_VERSION}</span></span>
+          <div style={{ position: 'relative', paddingTop: 16, flexShrink: 0 }}>
+            <span style={{ position: 'absolute', top: 0, left: 4, fontSize: 9, fontWeight: 600, color: '#7dd3fc', textTransform: 'uppercase', letterSpacing: '0.06em', whiteSpace: 'nowrap' }}>Experiment name/number</span>
             <input
               value={experimentName}
               onChange={e => setExperimentName(e.target.value)}
@@ -2839,7 +2851,7 @@ export default function App() {
               style={{ fontSize: 12, padding: '3px 10px', borderRadius: 14, border: experimentName ? '1px solid #334155' : '1px solid #0e7490', background: experimentName ? '#0f172a' : '#0c1a24', color: '#e2e8f0', width: 190, outline: 'none' }}
             />
           </div>
-          <div style={{ display: 'flex', gap: 6 }}>
+          <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
             <button onClick={() => setShowInstructions(true)} style={{
               padding: '4px 14px', borderRadius: 20, border: '1px solid #334155', cursor: 'pointer', fontSize: 12, fontWeight: 600,
               background: '#0f172a', color: '#94a3b8',
