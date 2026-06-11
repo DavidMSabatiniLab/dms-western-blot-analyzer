@@ -1198,7 +1198,9 @@ export default function App() {
     // Convert FileList to Array BEFORE clearing the input — clearing the input
     // mutates the live FileList object in place, so files would become empty otherwise.
     const fileArr = Array.from(e.target.files ?? [])
-    e.target.value = ''
+    // Do NOT reset e.target.value on mobile — iOS Safari invalidates File objects
+    // when the input is reset before the file has been read, causing silent failure.
+    if (!isMobile) e.target.value = ''
     if (!fileArr.length) return
     setUploadError(null)
     try {
