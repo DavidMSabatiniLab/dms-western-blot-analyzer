@@ -846,6 +846,7 @@ export default function App() {
   const [channelMode, setChannelMode] = useState<ChannelMode>('avg')
   const [invertSignal, setInvertSignal] = useState(true)  // true = dark bands on light background
   const [uploadError, setUploadError] = useState<string | null>(null)
+  const [uploadDebug, setUploadDebug] = useState<string[]>([])
   const [roiWasCropped, setRoiWasCropped] = useState(false)
   const [preCropSnapshot, setPreCropSnapshot] = useState<{
     imgSrc: string; loadedImg: HTMLImageElement | HTMLCanvasElement
@@ -1201,12 +1202,15 @@ export default function App() {
     // Do NOT reset e.target.value on mobile — iOS Safari invalidates File objects
     // when the input is reset before the file has been read, causing silent failure.
     if (!isMobile) e.target.value = ''
-    if (!fileArr.length) return
+    if (isMobile) setUploadDebug([`onChange fired — ${fileArr.length} file(s) detected`])
+    if (!fileArr.length) { if (isMobile) setUploadDebug(d => [...d, 'No files in FileList — exiting']); return }
     setUploadError(null)
     try {
       const allImages: StackImage[] = []
       for (const file of fileArr) {
+        if (isMobile) setUploadDebug(d => [...d, `Reading: ${file.name} (${file.type}, ${file.size} bytes)`])
         allImages.push(...(await buildStackImages(file)))
+        if (isMobile) setUploadDebug(d => [...d, `buildStackImages done for ${file.name}`])
       }
       if (!allImages.length) return
       // Validate: all images in a multi-file load must have the same dimensions
@@ -1223,10 +1227,14 @@ export default function App() {
           return
         }
       }
+      if (isMobile) setUploadDebug(d => [...d, `Calling freshLoad with ${allImages.length} image(s)`])
       freshLoad(allImages)
+      if (isMobile) setUploadDebug(d => [...d, 'freshLoad complete — image should appear'])
     } catch (err) {
       console.error('[WB] load error:', err)
-      setUploadError(err instanceof Error ? err.message : String(err))
+      const msg = err instanceof Error ? err.message : String(err)
+      if (isMobile) setUploadDebug(d => [...d, `ERROR: ${msg}`])
+      setUploadError(msg)
     }
   }
 
@@ -2934,6 +2942,13 @@ export default function App() {
                   </label>
                 )}
                 {uploadError && <div style={{ fontSize: 11, color: '#f87171', marginTop: 5, wordBreak: 'break-word' }}>{uploadError}</div>}
+                {isMobile && uploadDebug.length > 0 && (
+                  <div style={{ marginTop: 8, padding: '6px 8px', background: '#0f172a', borderRadius: 6, border: '1px solid #334155' }}>
+                    {uploadDebug.map((msg, i) => (
+                      <div key={i} style={{ fontSize: 10, color: '#fbbf24', fontFamily: 'monospace', lineHeight: 1.6 }}>{msg}</div>
+                    ))}
+                  </div>
+                )}
                 {imgSrc && <div style={{ fontSize: 11, color: '#22d3ee', marginTop: 5 }}>{imgW}×{imgH} px</div>}
                 {/* Add more images to an existing stack — desktop only */}
                 {imgSrc && !isMobile && (
