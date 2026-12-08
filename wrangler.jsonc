@@ -1,0 +1,16 @@
+{
+  // Static-assets-only Cloudflare Worker serving the Vite build (all processing is client-side).
+  // Deploy: npm run build && npx wrangler deploy
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "dms-western-blot-analyzer",
+  "account_id": "970bbd6470e486cb53803f4ae0559a1e",
+  "compatibility_date": "2026-12-01",
+  "assets": {
+    "directory": "./dist",
+    "not_found_handling": "single-page-application"
+  },
+  "routes": [
+    { "pattern": "westernblot.sabatinisuite.com", "custom_domain": true }
+  ],
+  "workers_dev": false
+}

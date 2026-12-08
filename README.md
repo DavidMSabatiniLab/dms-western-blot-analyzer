@@ -50,3 +50,13 @@ Then open `http://localhost:5175` in your browser.
 ## Author
 
 David M. Sabatini Lab
+
+## Deployment (Cloudflare)
+
+Live at https://westernblot.sabatinisuite.com. It is a static build served by a Cloudflare Worker with static assets (`wrangler.jsonc`, IOCB account). Nothing runs server-side.
+
+```bash
+npm ci
+npm run build
+npx wrangler deploy
+```
